@@ -10,6 +10,25 @@
     <main>
       <h1>IoT Pager</h1>
       <p>Sistema de controle de filas para restaurantes e estandes.</p>
+
+      <h2>Estabelecimentos</h2>
+
+      {% if establishments %}
+        <ul class="establishment-list">
+          {% for establishment in establishments %}
+            <li>
+              <strong>{{ establishment[1] }}</strong>
+              <div class="establishment-actions">
+                <a href="{{ url_for('view_queue', establishment_id=establishment[0]) }}">Ver fila</a>
+                <a href="{{ url_for('register_queue_entry', establishment_id=establishment[0]) }}">Adicionar à fila</a>
+              </div>
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p>Nenhum estabelecimento cadastrado.</p>
+      {% endif %}
+
       <p><a href="{{ url_for('register_user') }}">Cadastrar usuário</a></p>
       <p><a href="{{ url_for('register_establishment') }}">Cadastrar estabelecimento</a></p>
     </main>

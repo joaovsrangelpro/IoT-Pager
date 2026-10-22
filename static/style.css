@@ -37,13 +37,15 @@ select {
   margin-bottom: 16px;
 }
 
-.queue-list {
+.queue-list,
+.establishment-list {
   padding: 0;
   text-align: left;
   list-style: none;
 }
 
-.queue-list li {
+.queue-list li,
+.establishment-list li {
   padding: 16px 0;
   border-bottom: 1px solid #ddd;
 }
@@ -51,6 +53,15 @@ select {
 .queue-list span {
   display: block;
   margin-top: 4px;
+}
+
+.establishment-actions {
+  margin-top: 8px;
+}
+
+.establishment-actions a {
+  display: inline-block;
+  margin-right: 12px;
 }
 
 button {

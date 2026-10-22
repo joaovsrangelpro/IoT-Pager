@@ -8,7 +8,19 @@ app = Flask(__name__)
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    connection = db.connect_db()
+
+    try:
+        establishments = connection.execute(
+            "SELECT id, name FROM establishment ORDER BY name, id"
+        ).fetchall()
+    finally:
+        connection.close()
+
+    return render_template(
+        "index.html",
+        establishments=establishments,
+    )
 
 
 @app.route("/users/new", methods=["GET", "POST"])
