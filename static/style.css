@@ -24,12 +24,17 @@ label {
   margin-bottom: 8px;
 }
 
-input {
+input,
+select {
   box-sizing: border-box;
   width: 100%;
   padding: 10px;
   border: 1px solid #aaa;
   border-radius: 4px;
+}
+
+.field {
+  margin-bottom: 16px;
 }
 
 button {

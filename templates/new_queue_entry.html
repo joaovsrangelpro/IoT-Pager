@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Entrada na fila | IoT Pager</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main>
+      <h1>{{ establishment[1] }}</h1>
+      <p>Adicionar cliente à fila</p>
+
+      {% if error %}
+        <p class="message error">{{ error }}</p>
+      {% endif %}
+
+      {% if success %}
+        <p class="message success">{{ success }}</p>
+      {% endif %}
+
+      <form method="post">
+        <div class="field">
+          <label for="user_id">Usuário</label>
+          <select id="user_id" name="user_id">
+            <option value="">Selecione um usuário</option>
+            {% for user in users %}
+              <option value="{{ user[0] }}"{% if selected_user_id == user[0]|string %} selected{% endif %}>{{ user[1] }}</option>
+            {% endfor %}
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="party_size">Quantidade de pessoas</label>
+          <input id="party_size" name="party_size" type="number" min="1" step="1" value="{{ party_size }}">
+        </div>
+
+        <button type="submit">Entrar na fila</button>
+      </form>
+
+      <a href="{{ url_for('index') }}">Voltar para o início</a>
+    </main>
+  </body>
+</html>
