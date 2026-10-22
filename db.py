@@ -9,7 +9,9 @@ SCHEMA_PATH = PROJECT_ROOT / "schema.sql"
 
 def connect_db():
     DATABASE_PATH.parent.mkdir(exist_ok=True)
-    return sqlite3.connect(DATABASE_PATH)
+    connection = sqlite3.connect(DATABASE_PATH)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
 
 
 def init_db():

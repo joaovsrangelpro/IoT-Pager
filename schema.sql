@@ -7,3 +7,14 @@ CREATE TABLE IF NOT EXISTS establishment (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS queue_entry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    establishment_id INTEGER NOT NULL,
+    party_size INTEGER NOT NULL CHECK (party_size > 0),
+    status TEXT NOT NULL DEFAULT 'waiting',
+    joined_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES user (id),
+    FOREIGN KEY (establishment_id) REFERENCES establishment (id)
+);
