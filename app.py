@@ -42,5 +42,39 @@ def register_user():
     )
 
 
+@app.route("/establishments/new", methods=["GET", "POST"])
+def register_establishment():
+    error = None
+    success = None
+    name = ""
+
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+
+        if not name:
+            error = "Informe o nome do estabelecimento."
+        else:
+            connection = db.connect_db()
+
+            try:
+                connection.execute(
+                    "INSERT INTO establishment (name) VALUES (?)",
+                    (name,),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            success = "Estabelecimento cadastrado com sucesso."
+            name = ""
+
+    return render_template(
+        "new_establishment.html",
+        error=error,
+        success=success,
+        name=name,
+    )
+
+
 if __name__ == "__main__":
     app.run(debug=True)

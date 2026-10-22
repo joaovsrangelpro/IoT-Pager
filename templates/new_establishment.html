@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Cadastrar estabelecimento | IoT Pager</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main>
+      <h1>Cadastrar estabelecimento</h1>
+
+      {% if error %}
+        <p class="message error">{{ error }}</p>
+      {% endif %}
+
+      {% if success %}
+        <p class="message success">{{ success }}</p>
+      {% endif %}
+
+      <form method="post">
+        <label for="name">Nome do estabelecimento</label>
+        <input id="name" name="name" type="text" value="{{ name }}">
+        <button type="submit">Cadastrar</button>
+      </form>
+
+      <a href="{{ url_for('index') }}">Voltar para o início</a>
+    </main>
+  </body>
+</html>
