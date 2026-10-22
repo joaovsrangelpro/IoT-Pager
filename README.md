@@ -6,6 +6,7 @@ Sistema web para controle de filas em restaurantes e estandes.
 
 - Python
 - Flask
+- SQLite
 - HTML com templates Jinja
 - CSS
 
@@ -33,6 +34,16 @@ Instale as dependências:
 ```bash
 pip install -r requirements.txt
 ```
+
+## Banco de dados
+
+Inicialize o banco SQLite:
+
+```bash
+python db.py
+```
+
+O banco será criado em `instance/pager.sqlite3`.
 
 ## Execução
 
