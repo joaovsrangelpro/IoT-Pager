@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Fila | IoT Pager</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main>
+      <h1>Fila — {{ establishment[1] }}</h1>
+
+      {% if entries %}
+        <ul class="queue-list">
+          {% for entry in entries %}
+            <li>
+              <strong>{{ loop.index }}. {{ entry[1] }}</strong>
+              <span>{{ entry[2] }} pessoa(s)</span>
+              <span>Entrada: {{ entry[3] }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p>A fila está vazia.</p>
+      {% endif %}
+
+      <p>
+        <a href="{{ url_for('register_queue_entry', establishment_id=establishment[0]) }}">
+          Adicionar pessoa à fila
+        </a>
+      </p>
+      <a href="{{ url_for('index') }}">Voltar para o início</a>
+    </main>
+  </body>
+</html>

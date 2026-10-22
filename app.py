@@ -157,5 +157,43 @@ def register_queue_entry(establishment_id):
         connection.close()
 
 
+@app.route("/establishments/<int:establishment_id>/queue")
+def view_queue(establishment_id):
+    connection = db.connect_db()
+
+    try:
+        establishment = connection.execute(
+            "SELECT id, name FROM establishment WHERE id = ?",
+            (establishment_id,),
+        ).fetchone()
+
+        if establishment is None:
+            abort(404, description="Estabelecimento não encontrado.")
+
+        entries = connection.execute(
+            """
+            SELECT
+                queue_entry.id,
+                user.name,
+                queue_entry.party_size,
+                strftime('%H:%M', queue_entry.joined_at)
+            FROM queue_entry
+            JOIN user ON user.id = queue_entry.user_id
+            WHERE queue_entry.establishment_id = ?
+              AND queue_entry.status = 'waiting'
+            ORDER BY queue_entry.joined_at ASC, queue_entry.id ASC
+            """,
+            (establishment_id,),
+        ).fetchall()
+
+        return render_template(
+            "queue.html",
+            establishment=establishment,
+            entries=entries,
+        )
+    finally:
+        connection.close()
+
+
 if __name__ == "__main__":
     app.run(debug=True)

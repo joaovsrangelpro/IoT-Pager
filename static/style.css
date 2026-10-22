@@ -37,6 +37,22 @@ select {
   margin-bottom: 16px;
 }
 
+.queue-list {
+  padding: 0;
+  text-align: left;
+  list-style: none;
+}
+
+.queue-list li {
+  padding: 16px 0;
+  border-bottom: 1px solid #ddd;
+}
+
+.queue-list span {
+  display: block;
+  margin-top: 4px;
+}
+
 button {
   margin-top: 16px;
   padding: 10px 16px;
