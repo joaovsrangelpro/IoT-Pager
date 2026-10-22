@@ -13,3 +13,46 @@ main {
   background-color: #fff;
   border-radius: 8px;
 }
+
+form {
+  margin: 24px 0;
+  text-align: left;
+}
+
+label {
+  display: block;
+  margin-bottom: 8px;
+}
+
+input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #aaa;
+  border-radius: 4px;
+}
+
+button {
+  margin-top: 16px;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: 4px;
+  color: #fff;
+  background-color: #2457a6;
+  cursor: pointer;
+}
+
+.message {
+  padding: 10px;
+  border-radius: 4px;
+}
+
+.error {
+  color: #8a1c1c;
+  background-color: #fde8e8;
+}
+
+.success {
+  color: #1f6037;
+  background-color: #e6f4ea;
+}
