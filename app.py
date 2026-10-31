@@ -136,26 +136,34 @@ def delete_establishment(establishment_id):
         if establishment is None:
             abort(404, description="Estabelecimento não encontrado.")
 
-        related_entries = connection.execute(
+        waiting_entries = connection.execute(
             """
             SELECT COUNT(*)
             FROM public.iot_pager_queue_entry
             WHERE establishment_id = %s
+              AND status = 'waiting'
             """,
             (establishment_id,),
         ).fetchone()[0]
 
-        if related_entries > 0:
+        if waiting_entries > 0:
             return redirect(
                 url_for(
                     "index",
                     error=(
                         "O estabelecimento não pode ser excluído porque "
-                        "possui entradas na fila."
+                        "possui pessoas aguardando na fila."
                     ),
                 )
             )
 
+        connection.execute(
+            """
+            DELETE FROM public.iot_pager_queue_entry
+            WHERE establishment_id = %s
+            """,
+            (establishment_id,),
+        )
         connection.execute(
             """
             DELETE FROM public.iot_pager_establishment
