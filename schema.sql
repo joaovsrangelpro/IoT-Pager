@@ -22,3 +22,7 @@ CREATE TABLE IF NOT EXISTS public.iot_pager_queue_entry (
         FOREIGN KEY (establishment_id)
         REFERENCES public.iot_pager_establishment (id)
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_user
+    ON public.iot_pager_queue_entry (user_cpf, establishment_id)
+    WHERE status = 'waiting';

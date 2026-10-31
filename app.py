@@ -1,4 +1,5 @@
 from flask import Flask, abort, redirect, render_template, request, url_for
+from psycopg.errors import UniqueViolation
 
 import db
 
@@ -228,26 +229,41 @@ def register_queue_entry(establishment_id):
                 error = "Selecione um usuário válido."
             elif party_size is None or party_size <= 0:
                 error = "Informe uma quantidade de pessoas maior que zero."
+            elif connection.execute(
+                """
+                SELECT id
+                FROM public.iot_pager_queue_entry
+                WHERE user_cpf = %s
+                  AND establishment_id = %s
+                  AND status = 'waiting'
+                """,
+                (selected_user_cpf, establishment_id),
+            ).fetchone() is not None:
+                error = "Este usuário já está aguardando nesta fila."
             else:
-                connection.execute(
-                    """
-                    INSERT INTO public.iot_pager_queue_entry (
-                        user_cpf,
-                        establishment_id,
-                        party_size
+                try:
+                    connection.execute(
+                        """
+                        INSERT INTO public.iot_pager_queue_entry (
+                            user_cpf,
+                            establishment_id,
+                            party_size
+                        )
+                        VALUES (%s, %s, %s)
+                        """,
+                        (selected_user_cpf, establishment_id, party_size),
                     )
-                    VALUES (%s, %s, %s)
-                    """,
-                    (selected_user_cpf, establishment_id, party_size),
-                )
-                connection.commit()
-
-                success = (
-                    f"{user[1]} entrou na fila de {establishment[1]} "
-                    f"com {party_size} pessoa(s)."
-                )
-                selected_user_cpf = ""
-                party_size_text = ""
+                    connection.commit()
+                except UniqueViolation:
+                    connection.rollback()
+                    error = "Este usuário já está aguardando nesta fila."
+                else:
+                    success = (
+                        f"{user[1]} entrou na fila de {establishment[1]} "
+                        f"com {party_size} pessoa(s)."
+                    )
+                    selected_user_cpf = ""
+                    party_size_text = ""
 
         return render_template(
             "new_queue_entry.html",
