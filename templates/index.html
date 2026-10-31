@@ -11,6 +11,14 @@
       <h1>IoT Pager</h1>
       <p>Sistema de controle de filas para restaurantes e estandes.</p>
 
+      {% if error %}
+        <p class="message error">{{ error }}</p>
+      {% endif %}
+
+      {% if message %}
+        <p class="message success">{{ message }}</p>
+      {% endif %}
+
       <h2>Estabelecimentos</h2>
 
       {% if establishments %}
@@ -21,6 +29,10 @@
               <div class="establishment-actions">
                 <a href="{{ url_for('view_queue', establishment_id=establishment[0]) }}">Ver fila</a>
                 <a href="{{ url_for('register_queue_entry', establishment_id=establishment[0]) }}">Adicionar à fila</a>
+                <a href="{{ url_for('edit_establishment', establishment_id=establishment[0]) }}">Editar</a>
+                <form class="inline-form" method="post" action="{{ url_for('delete_establishment', establishment_id=establishment[0]) }}">
+                  <button class="danger" type="submit">Excluir</button>
+                </form>
               </div>
             </li>
           {% endfor %}
@@ -29,7 +41,6 @@
         <p>Nenhum estabelecimento cadastrado.</p>
       {% endif %}
 
-      <p><a href="{{ url_for('register_user') }}">Cadastrar usuário</a></p>
       <p><a href="{{ url_for('register_establishment') }}">Cadastrar estabelecimento</a></p>
     </main>
   </body>

@@ -3,12 +3,12 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Cadastrar usuário | IoT Pager</title>
+    <title>Editar estabelecimento | IoT Pager</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   </head>
   <body>
     <main>
-      <h1>Cadastrar usuário</h1>
+      <h1>Editar estabelecimento</h1>
 
       {% if error %}
         <p class="message error">{{ error }}</p>
@@ -21,7 +21,7 @@
       <form method="post">
         <label for="name">Nome</label>
         <input id="name" name="name" type="text" value="{{ name }}">
-        <button type="submit">Cadastrar</button>
+        <button type="submit">Salvar</button>
       </form>
 
       <a href="{{ url_for('index') }}">Voltar para o início</a>

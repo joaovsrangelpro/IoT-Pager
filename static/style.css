@@ -56,12 +56,36 @@ select {
 }
 
 .establishment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
   margin-top: 8px;
 }
 
 .establishment-actions a {
   display: inline-block;
-  margin-right: 12px;
+}
+
+.queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.inline-form {
+  display: inline;
+  margin: 0;
+}
+
+.inline-form button {
+  margin: 0;
+}
+
+button.danger {
+  background-color: #8a1c1c;
 }
 
 button {

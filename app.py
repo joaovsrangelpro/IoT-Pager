@@ -1,4 +1,4 @@
-from flask import Flask, abort, render_template, request
+from flask import Flask, abort, redirect, render_template, request, url_for
 
 import db
 
@@ -12,7 +12,11 @@ def index():
 
     try:
         establishments = connection.execute(
-            "SELECT id, name FROM establishment ORDER BY name, id"
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            ORDER BY name, id
+            """
         ).fetchall()
     finally:
         connection.close()
@@ -20,37 +24,8 @@ def index():
     return render_template(
         "index.html",
         establishments=establishments,
-    )
-
-
-@app.route("/users/new", methods=["GET", "POST"])
-def register_user():
-    error = None
-    success = None
-    name = ""
-
-    if request.method == "POST":
-        name = request.form.get("name", "").strip()
-
-        if not name:
-            error = "Informe o nome do usuário."
-        else:
-            connection = db.connect_db()
-
-            try:
-                connection.execute("INSERT INTO user (name) VALUES (?)", (name,))
-                connection.commit()
-            finally:
-                connection.close()
-
-            success = "Usuário cadastrado com sucesso."
-            name = ""
-
-    return render_template(
-        "new_user.html",
-        error=error,
-        success=success,
-        name=name,
+        message=request.args.get("message"),
+        error=request.args.get("error"),
     )
 
 
@@ -70,7 +45,10 @@ def register_establishment():
 
             try:
                 connection.execute(
-                    "INSERT INTO establishment (name) VALUES (?)",
+                    """
+                    INSERT INTO public.iot_pager_establishment (name)
+                    VALUES (%s)
+                    """,
                     (name,),
                 )
                 connection.commit()
@@ -89,6 +67,114 @@ def register_establishment():
 
 
 @app.route(
+    "/establishments/<int:establishment_id>/edit",
+    methods=["GET", "POST"],
+)
+def edit_establishment(establishment_id):
+    connection = db.connect_db()
+
+    try:
+        establishment = connection.execute(
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
+            (establishment_id,),
+        ).fetchone()
+
+        if establishment is None:
+            abort(404, description="Estabelecimento não encontrado.")
+
+        error = None
+        success = None
+        name = establishment[1]
+
+        if request.method == "POST":
+            name = request.form.get("name", "").strip()
+
+            if not name:
+                error = "Informe o nome do estabelecimento."
+            else:
+                connection.execute(
+                    """
+                    UPDATE public.iot_pager_establishment
+                    SET name = %s
+                    WHERE id = %s
+                    """,
+                    (name, establishment_id),
+                )
+                connection.commit()
+                success = "Estabelecimento atualizado com sucesso."
+
+        return render_template(
+            "edit_establishment.html",
+            establishment_id=establishment_id,
+            name=name,
+            error=error,
+            success=success,
+        )
+    finally:
+        connection.close()
+
+
+@app.post("/establishments/<int:establishment_id>/delete")
+def delete_establishment(establishment_id):
+    connection = db.connect_db()
+
+    try:
+        establishment = connection.execute(
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
+            (establishment_id,),
+        ).fetchone()
+
+        if establishment is None:
+            abort(404, description="Estabelecimento não encontrado.")
+
+        related_entries = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM public.iot_pager_queue_entry
+            WHERE establishment_id = %s
+            """,
+            (establishment_id,),
+        ).fetchone()[0]
+
+        if related_entries > 0:
+            return redirect(
+                url_for(
+                    "index",
+                    error=(
+                        "O estabelecimento não pode ser excluído porque "
+                        "possui entradas na fila."
+                    ),
+                )
+            )
+
+        connection.execute(
+            """
+            DELETE FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
+            (establishment_id,),
+        )
+        connection.commit()
+
+        return redirect(
+            url_for(
+                "index",
+                message=f"{establishment[1]} foi excluído com sucesso.",
+            )
+        )
+    finally:
+        connection.close()
+
+
+@app.route(
     "/establishments/<int:establishment_id>/queue/new",
     methods=["GET", "POST"],
 )
@@ -97,7 +183,11 @@ def register_queue_entry(establishment_id):
 
     try:
         establishment = connection.execute(
-            "SELECT id, name FROM establishment WHERE id = ?",
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
             (establishment_id,),
         ).fetchone()
 
@@ -105,26 +195,29 @@ def register_queue_entry(establishment_id):
             abort(404, description="Estabelecimento não encontrado.")
 
         users = connection.execute(
-            "SELECT id, name FROM user ORDER BY name, id"
+            """
+            SELECT cpf, nome
+            FROM public."_totem_ProjetoFinal"
+            ORDER BY nome, cpf
+            """
         ).fetchall()
         error = None
         success = None
-        selected_user_id = ""
+        selected_user_cpf = ""
         party_size_text = ""
 
         if request.method == "POST":
-            selected_user_id = request.form.get("user_id", "")
+            selected_user_cpf = request.form.get("user_cpf", "").strip()
             party_size_text = request.form.get("party_size", "").strip()
 
-            try:
-                user_id = int(selected_user_id)
-            except ValueError:
-                user = None
-            else:
-                user = connection.execute(
-                    "SELECT id, name FROM user WHERE id = ?",
-                    (user_id,),
-                ).fetchone()
+            user = connection.execute(
+                """
+                SELECT cpf, nome
+                FROM public."_totem_ProjetoFinal"
+                WHERE cpf = %s
+                """,
+                (selected_user_cpf,),
+            ).fetchone()
 
             try:
                 party_size = int(party_size_text)
@@ -138,14 +231,14 @@ def register_queue_entry(establishment_id):
             else:
                 connection.execute(
                     """
-                    INSERT INTO queue_entry (
-                        user_id,
+                    INSERT INTO public.iot_pager_queue_entry (
+                        user_cpf,
                         establishment_id,
                         party_size
                     )
-                    VALUES (?, ?, ?)
+                    VALUES (%s, %s, %s)
                     """,
-                    (user_id, establishment_id, party_size),
+                    (selected_user_cpf, establishment_id, party_size),
                 )
                 connection.commit()
 
@@ -153,7 +246,7 @@ def register_queue_entry(establishment_id):
                     f"{user[1]} entrou na fila de {establishment[1]} "
                     f"com {party_size} pessoa(s)."
                 )
-                selected_user_id = ""
+                selected_user_cpf = ""
                 party_size_text = ""
 
         return render_template(
@@ -162,7 +255,7 @@ def register_queue_entry(establishment_id):
             users=users,
             error=error,
             success=success,
-            selected_user_id=selected_user_id,
+            selected_user_cpf=selected_user_cpf,
             party_size=party_size_text,
         )
     finally:
@@ -175,7 +268,11 @@ def view_queue(establishment_id):
 
     try:
         establishment = connection.execute(
-            "SELECT id, name FROM establishment WHERE id = ?",
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
             (establishment_id,),
         ).fetchone()
 
@@ -186,12 +283,16 @@ def view_queue(establishment_id):
             """
             SELECT
                 queue_entry.id,
-                user.name,
+                shared_user.nome,
                 queue_entry.party_size,
-                strftime('%H:%M', queue_entry.joined_at)
-            FROM queue_entry
-            JOIN user ON user.id = queue_entry.user_id
-            WHERE queue_entry.establishment_id = ?
+                TO_CHAR(
+                    queue_entry.joined_at AT TIME ZONE 'America/Sao_Paulo',
+                    'HH24:MI'
+                )
+            FROM public.iot_pager_queue_entry AS queue_entry
+            JOIN public."_totem_ProjetoFinal" AS shared_user
+              ON shared_user.cpf = queue_entry.user_cpf
+            WHERE queue_entry.establishment_id = %s
               AND queue_entry.status = 'waiting'
             ORDER BY queue_entry.joined_at ASC, queue_entry.id ASC
             """,
@@ -202,6 +303,213 @@ def view_queue(establishment_id):
             "queue.html",
             establishment=establishment,
             entries=entries,
+            message=request.args.get("message"),
+            error=request.args.get("error"),
+        )
+    finally:
+        connection.close()
+
+
+@app.route(
+    "/establishments/<int:establishment_id>/queue/<int:entry_id>/edit",
+    methods=["GET", "POST"],
+)
+def edit_queue_entry(establishment_id, entry_id):
+    connection = db.connect_db()
+
+    try:
+        entry = connection.execute(
+            """
+            SELECT
+                queue_entry.id,
+                queue_entry.party_size,
+                queue_entry.status,
+                shared_user.nome,
+                establishment.name
+            FROM public.iot_pager_queue_entry AS queue_entry
+            JOIN public."_totem_ProjetoFinal" AS shared_user
+              ON shared_user.cpf = queue_entry.user_cpf
+            JOIN public.iot_pager_establishment AS establishment
+              ON establishment.id = queue_entry.establishment_id
+            WHERE queue_entry.id = %s
+              AND queue_entry.establishment_id = %s
+            """,
+            (entry_id, establishment_id),
+        ).fetchone()
+
+        if entry is None:
+            abort(404, description="Entrada na fila não encontrada.")
+
+        if entry[2] != "waiting":
+            abort(
+                400,
+                description="Somente entradas aguardando podem ser alteradas.",
+            )
+
+        error = None
+        party_size_text = str(entry[1])
+
+        if request.method == "POST":
+            party_size_text = request.form.get("party_size", "").strip()
+
+            try:
+                party_size = int(party_size_text)
+            except ValueError:
+                party_size = None
+
+            if party_size is None or party_size <= 0:
+                error = "Informe uma quantidade de pessoas maior que zero."
+            else:
+                updated_entry = connection.execute(
+                    """
+                    UPDATE public.iot_pager_queue_entry
+                    SET party_size = %s
+                    WHERE id = %s
+                      AND establishment_id = %s
+                      AND status = 'waiting'
+                    RETURNING id
+                    """,
+                    (party_size, entry_id, establishment_id),
+                ).fetchone()
+
+                if updated_entry is None:
+                    abort(
+                        400,
+                        description=(
+                            "A entrada não está mais aguardando e não pode "
+                            "ser alterada."
+                        ),
+                    )
+
+                connection.commit()
+                return redirect(
+                    url_for(
+                        "view_queue",
+                        establishment_id=establishment_id,
+                        message="Quantidade atualizada com sucesso.",
+                    )
+                )
+
+        return render_template(
+            "edit_queue_entry.html",
+            entry=entry,
+            establishment_id=establishment_id,
+            party_size=party_size_text,
+            error=error,
+        )
+    finally:
+        connection.close()
+
+
+@app.post(
+    "/establishments/<int:establishment_id>/queue/<int:entry_id>/serve"
+)
+def serve_queue_entry(establishment_id, entry_id):
+    connection = db.connect_db()
+
+    try:
+        entry = connection.execute(
+            """
+            SELECT status
+            FROM public.iot_pager_queue_entry
+            WHERE id = %s
+              AND establishment_id = %s
+            """,
+            (entry_id, establishment_id),
+        ).fetchone()
+
+        if entry is None:
+            abort(404, description="Entrada na fila não encontrada.")
+
+        if entry[0] != "waiting":
+            abort(
+                400,
+                description="Somente entradas aguardando podem receber baixa.",
+            )
+
+        updated_entry = connection.execute(
+            """
+            UPDATE public.iot_pager_queue_entry
+            SET status = 'served'
+            WHERE id = %s
+              AND establishment_id = %s
+              AND status = 'waiting'
+            RETURNING id
+            """,
+            (entry_id, establishment_id),
+        ).fetchone()
+
+        if updated_entry is None:
+            abort(
+                400,
+                description="A entrada não está mais aguardando.",
+            )
+
+        connection.commit()
+
+        return redirect(
+            url_for(
+                "view_queue",
+                establishment_id=establishment_id,
+                message="Entrada finalizada com sucesso.",
+            )
+        )
+    finally:
+        connection.close()
+
+
+@app.post(
+    "/establishments/<int:establishment_id>/queue/<int:entry_id>/cancel"
+)
+def cancel_queue_entry(establishment_id, entry_id):
+    connection = db.connect_db()
+
+    try:
+        entry = connection.execute(
+            """
+            SELECT status
+            FROM public.iot_pager_queue_entry
+            WHERE id = %s
+              AND establishment_id = %s
+            """,
+            (entry_id, establishment_id),
+        ).fetchone()
+
+        if entry is None:
+            abort(404, description="Entrada na fila não encontrada.")
+
+        if entry[0] != "waiting":
+            abort(
+                400,
+                description="Somente entradas aguardando podem ser canceladas.",
+            )
+
+        updated_entry = connection.execute(
+            """
+            UPDATE public.iot_pager_queue_entry
+            SET status = 'cancelled'
+            WHERE id = %s
+              AND establishment_id = %s
+              AND status = 'waiting'
+            RETURNING id
+            """,
+            (entry_id, establishment_id),
+        ).fetchone()
+
+        if updated_entry is None:
+            abort(
+                400,
+                description="A entrada não está mais aguardando.",
+            )
+
+        connection.commit()
+
+        return redirect(
+            url_for(
+                "view_queue",
+                establishment_id=establishment_id,
+                message="Entrada cancelada com sucesso.",
+            )
         )
     finally:
         connection.close()

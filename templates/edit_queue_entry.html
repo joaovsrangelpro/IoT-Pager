@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Corrigir quantidade | IoT Pager</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  </head>
+  <body>
+    <main>
+      <h1>Corrigir quantidade</h1>
+      <p>{{ entry[3] }} — {{ entry[4] }}</p>
+
+      {% if error %}
+        <p class="message error">{{ error }}</p>
+      {% endif %}
+
+      <form method="post">
+        <label for="party_size">Quantidade de pessoas</label>
+        <input id="party_size" name="party_size" type="number" min="1" step="1" value="{{ party_size }}">
+        <button type="submit">Salvar</button>
+      </form>
+
+      <a href="{{ url_for('view_queue', establishment_id=establishment_id) }}">Voltar para a fila</a>
+    </main>
+  </body>
+</html>
