@@ -1,17 +1,39 @@
-import sqlite3
+import os
 from pathlib import Path
+
+import psycopg
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DATABASE_PATH = PROJECT_ROOT / "instance" / "pager.sqlite3"
 SCHEMA_PATH = PROJECT_ROOT / "schema.sql"
 
 
 def connect_db():
-    DATABASE_PATH.parent.mkdir(exist_ok=True)
-    connection = sqlite3.connect(DATABASE_PATH)
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    variable_names = (
+        "DB_HOST",
+        "DB_PORT",
+        "DB_NAME",
+        "DB_USER",
+        "DB_PASSWORD",
+    )
+    missing_variables = [
+        name for name in variable_names if not os.environ.get(name)
+    ]
+
+    if missing_variables:
+        missing_list = ", ".join(missing_variables)
+        raise RuntimeError(
+            f"Variáveis de banco ausentes: {missing_list}"
+        )
+
+    return psycopg.connect(
+        host=os.environ["DB_HOST"],
+        port=os.environ["DB_PORT"],
+        dbname=os.environ["DB_NAME"],
+        user=os.environ["DB_USER"],
+        password=os.environ["DB_PASSWORD"],
+        sslmode="require",
+    )
 
 
 def init_db():
@@ -19,7 +41,7 @@ def init_db():
 
     try:
         schema = SCHEMA_PATH.read_text(encoding="utf-8")
-        connection.executescript(schema)
+        connection.execute(schema)
         connection.commit()
     finally:
         connection.close()
@@ -27,4 +49,4 @@ def init_db():
 
 if __name__ == "__main__":
     init_db()
-    print(f"Banco inicializado em {DATABASE_PATH}")
+    print("Tabelas do IoT Pager inicializadas no PostgreSQL.")

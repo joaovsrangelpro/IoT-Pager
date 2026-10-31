@@ -6,13 +6,13 @@ Sistema web para controle de filas em restaurantes e estandes.
 
 - Python
 - Flask
-- SQLite
+- PostgreSQL
 - HTML com templates Jinja
 - CSS
 
 ## Requisitos
 
-- Python 3.9 ou superior
+- Python 3.10 ou superior
 
 ## Instalação
 
@@ -35,15 +35,30 @@ Instale as dependências:
 pip install -r requirements.txt
 ```
 
-## Banco de dados
+## Configuração do PostgreSQL
 
-Inicialize o banco SQLite:
+Configure as variáveis de ambiente antes de iniciar a aplicação:
+
+```bash
+export DB_HOST=postgresql.janks.dev.br
+export DB_PORT=5432
+export DB_NAME=projeto
+export DB_USER=iot
+export DB_PASSWORD='sua-senha'
+```
+
+A conexão utiliza SSL obrigatório. A senha não deve ser adicionada ao
+repositório.
+
+Inicialize as tabelas do IoT Pager:
 
 ```bash
 python db.py
 ```
 
-O banco será criado em `instance/pager.sqlite3`.
+Esse comando cria somente as tabelas `iot_pager_establishment` e
+`iot_pager_queue_entry`. Os usuários são consultados da tabela compartilhada
+`public."_totem_ProjetoFinal"`.
 
 ## Execução
 
