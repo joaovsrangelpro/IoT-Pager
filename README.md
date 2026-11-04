@@ -58,7 +58,12 @@ python db.py
 
 Esse comando cria somente as tabelas `iot_pager_establishment` e
 `iot_pager_queue_entry`. Os usuários são consultados da tabela compartilhada
-`public."_totem_ProjetoFinal"`.
+`public.clientes`. Cada entrada se relaciona com `clientes.id` por `user_id`.
+O formulário mostra nome e CPF, mas envia o ID. A aplicação não altera clientes.
+
+O status da fila utiliza o ENUM PostgreSQL `public.iot_pager_queue_status`, com
+os valores `waiting`, `served` e `cancelled`. A inicialização pode ser repetida
+sem apagar registros existentes.
 
 ## Execução
 

@@ -205,28 +205,32 @@ def register_queue_entry(establishment_id):
 
         users = connection.execute(
             """
-            SELECT cpf, nome
-            FROM public."_totem_ProjetoFinal"
-            ORDER BY nome, cpf
+            SELECT id, nome, cpf
+            FROM public.clientes
+            ORDER BY nome, id
             """
         ).fetchall()
         error = None
         success = None
-        selected_user_cpf = ""
+        selected_user_id = None
         party_size_text = ""
 
         if request.method == "POST":
-            selected_user_cpf = request.form.get("user_cpf", "").strip()
             party_size_text = request.form.get("party_size", "").strip()
 
-            user = connection.execute(
-                """
-                SELECT cpf, nome
-                FROM public."_totem_ProjetoFinal"
-                WHERE cpf = %s
-                """,
-                (selected_user_cpf,),
-            ).fetchone()
+            try:
+                selected_user_id = int(request.form.get("user_id", ""))
+            except ValueError:
+                user = None
+            else:
+                user = connection.execute(
+                    """
+                    SELECT id, nome, cpf
+                    FROM public.clientes
+                    WHERE id = %s
+                    """,
+                    (selected_user_id,),
+                ).fetchone()
 
             try:
                 party_size = int(party_size_text)
@@ -241,11 +245,11 @@ def register_queue_entry(establishment_id):
                 """
                 SELECT id
                 FROM public.iot_pager_queue_entry
-                WHERE user_cpf = %s
+                WHERE user_id = %s
                   AND establishment_id = %s
                   AND status = 'waiting'
                 """,
-                (selected_user_cpf, establishment_id),
+                (selected_user_id, establishment_id),
             ).fetchone() is not None:
                 error = "Este usuário já está aguardando nesta fila."
             else:
@@ -253,13 +257,13 @@ def register_queue_entry(establishment_id):
                     connection.execute(
                         """
                         INSERT INTO public.iot_pager_queue_entry (
-                            user_cpf,
+                            user_id,
                             establishment_id,
                             party_size
                         )
                         VALUES (%s, %s, %s)
                         """,
-                        (selected_user_cpf, establishment_id, party_size),
+                        (selected_user_id, establishment_id, party_size),
                     )
                     connection.commit()
                 except UniqueViolation:
@@ -270,7 +274,7 @@ def register_queue_entry(establishment_id):
                         f"{user[1]} entrou na fila de {establishment[1]} "
                         f"com {party_size} pessoa(s)."
                     )
-                    selected_user_cpf = ""
+                    selected_user_id = None
                     party_size_text = ""
 
         return render_template(
@@ -279,7 +283,7 @@ def register_queue_entry(establishment_id):
             users=users,
             error=error,
             success=success,
-            selected_user_cpf=selected_user_cpf,
+            selected_user_id=selected_user_id,
             party_size=party_size_text,
         )
     finally:
@@ -314,8 +318,8 @@ def view_queue(establishment_id):
                     'HH24:MI'
                 )
             FROM public.iot_pager_queue_entry AS queue_entry
-            JOIN public."_totem_ProjetoFinal" AS shared_user
-              ON shared_user.cpf = queue_entry.user_cpf
+            JOIN public.clientes AS shared_user
+              ON shared_user.id = queue_entry.user_id
             WHERE queue_entry.establishment_id = %s
               AND queue_entry.status = 'waiting'
             ORDER BY queue_entry.joined_at ASC, queue_entry.id ASC
@@ -351,8 +355,8 @@ def edit_queue_entry(establishment_id, entry_id):
                 shared_user.nome,
                 establishment.name
             FROM public.iot_pager_queue_entry AS queue_entry
-            JOIN public."_totem_ProjetoFinal" AS shared_user
-              ON shared_user.cpf = queue_entry.user_cpf
+            JOIN public.clientes AS shared_user
+              ON shared_user.id = queue_entry.user_id
             JOIN public.iot_pager_establishment AS establishment
               ON establishment.id = queue_entry.establishment_id
             WHERE queue_entry.id = %s
