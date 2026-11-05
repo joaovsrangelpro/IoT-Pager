@@ -10,6 +10,8 @@ Preferences preferences;
 String deviceName = "ESP32-01";
 uint32_t establishmentId = 1;
 bool nvsAvailable = false;
+bool restartRequested = false;
+unsigned long restartRequestedAt = 0;
 
 bool lerId(const String &text, uint32_t &value) {
   if (text.isEmpty()) return false;
@@ -67,11 +69,11 @@ void carregarConfiguracoes() {
     Serial.println("Falha ao abrir NVS; usando valores padrao.");
     return;
   }
-  String saved = preferences.getString("config", "");
-  if (saved.isEmpty()) {
+  if (!preferences.isKey("config")) {
     Serial.println("NVS sem configuracao; usando valores padrao.");
     return;
   }
+  String saved = preferences.getString("config", "");
   int separator = saved.indexOf('\n');
   uint32_t savedId;
   String savedName = saved.substring(separator + 1);
@@ -121,6 +123,9 @@ void mostrarPagina() {
 <button type="submit">Salvar configurações</button>
 </form>
 <p><a href="/status">Ver estado do dispositivo</a></p>
+<form method="post" action="/restart">
+<button type="submit">Reiniciar ESP32</button>
+</form>
 </body></html>)HTML";
   server.send(200, "text/html; charset=utf-8", page);
 }
@@ -142,12 +147,17 @@ void receberConfiguracoes() {
   // Uma chave guarda os dois campos juntos, evitando uma gravacao pela metade.
   String saved = String(newId) + "\n" + newName;
   if (!nvsAvailable || preferences.putString("config", saved) != saved.length()) {
+    Serial.println("Falha ao salvar configuracoes na NVS.");
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar configurações na NVS.");
     return;
   }
   deviceName = newName;
   establishmentId = newId;
   Serial.println("Configuracoes salvas na NVS.");
+  Serial.print("Dispositivo salvo: ");
+  Serial.println(deviceName);
+  Serial.print("Estabelecimento salvo: ");
+  Serial.println(establishmentId);
   server.sendHeader("Location", "/");
   server.send(303, "text/plain; charset=utf-8", "Configurações salvas.");
 }
@@ -157,7 +167,17 @@ void mostrarStatus() {
   status += WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado";
   status += "\nDispositivo: " + deviceName;
   status += "\nEstabelecimento: " + String(establishmentId) + "\n";
+  // Permite conferir o reset real sem alterar o texto da pagina.
+  server.sendHeader("X-Uptime-Ms", String(millis()));
   server.send(200, "text/plain; charset=utf-8", status);
+}
+
+void reiniciarDispositivo() {
+  server.send(200, "text/plain; charset=utf-8",
+              "Reinicialização solicitada. Aguarde a reconexão do Wi-Fi e abra /status novamente.");
+  restartRequested = true;
+  restartRequestedAt = millis();
+  Serial.println("Reinicio por software solicitado; configuracoes NVS preservadas.");
 }
 
 void setup() {
@@ -166,15 +186,26 @@ void setup() {
   while (!Serial && millis() - started < 2000) delay(10);
   Serial.println("\nIoT Pager - servidor de configuracoes");
   carregarConfiguracoes();
+  Serial.print("Dispositivo carregado: ");
+  Serial.println(deviceName);
+  Serial.print("Estabelecimento carregado: ");
+  Serial.println(establishmentId);
   conectarWiFi();
   server.on("/", HTTP_GET, mostrarPagina);
   server.on("/config", HTTP_POST, receberConfiguracoes);
   server.on("/status", HTTP_GET, mostrarStatus);
+  server.on("/restart", HTTP_POST, reiniciarDispositivo);
   server.begin();
   Serial.println("HTTP na porta 80. No Mac: http://localhost:8180");
 }
 
 void loop() {
   server.handleClient();
+  // Aguarda a resposta HTTP sair antes de reiniciar o microcontrolador.
+  if (restartRequested && millis() - restartRequestedAt >= 1000) {
+    Serial.println("Executando ESP.restart()...");
+    restartRequested = false;
+    ESP.restart();
+  }
   delay(2);
 }

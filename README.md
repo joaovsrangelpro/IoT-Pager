@@ -120,17 +120,27 @@ Rotas do dispositivo:
 - `POST /config`: recebe `device_name` (1–32 caracteres) e `establishment_id`
   (inteiro de 1 a 4294967295). Retorna 400 se inválido, 500 se a NVS falhar
   ou redireciona para `/` após salvar.
-- `GET /status`: estado do Wi-Fi, nome e ID atuais em texto simples.
+- `GET /status`: estado do Wi-Fi, nome e ID atuais em texto simples. O cabeçalho
+  `X-Uptime-Ms` informa o tempo desde o boot para conferir a reinicialização.
+- `POST /restart`: responde e agenda `ESP.restart()` após um segundo, sem apagar NVS.
 
 Os valores padrão são `ESP32-01` e estabelecimento `1`. `Preferences` grava
 os dois campos juntos na chave `config` do namespace `pager` na NVS.
 O LittleFS permanece configurado como nas aulas, mas não é utilizado pelo firmware.
 
-Para testar persistência, salve novos valores, reinicie a placa dentro da
-mesma sessão e confira `/status`. Teste separadamente parar e abrir uma nova
-simulação: a preservação da flash entre sessões depende do simulador; se ele
-recarregar a imagem compilada, os valores voltam ao padrão. Não considere
-uma nova sessão equivalente a um reset da placa com a mesma flash.
+Para testar persistência, salve `Pager-Teste-2` e estabelecimento `3`, confira
+`/status` e clique em **Reiniciar ESP32** na página principal. Mantenha o Wokwi
+visível e aguarde as mensagens de reinicialização, recuperação da NVS e conexão
+Wi-Fi no monitor serial. Atualize `/status`: os mesmos valores devem aparecer.
+Esse botão reinicia o microcontrolador dentro da sessão atual.
+
+Atualizar `/status` apenas consulta os valores; não reinicia o dispositivo.
+O botão verde **Restart the simulation** reinicia a simulação inteira e pode
+recarregar a imagem original, descartando as gravações da sessão. Esse problema
+é relatado na [discussão Wokwi #1142](https://github.com/wokwi/wokwi-features/issues/1142).
+Não foi encontrada uma opção oficial de persistência NVS entre sessões na
+documentação da extensão 4.1.0. O teste com `ESP.restart()` deve ser separado
+do teste de parar e abrir uma nova simulação ou recompilar o firmware.
 
 Referências: [Wokwi + PlatformIO](https://docs.wokwi.com/vscode/platformio),
 [ESP32 HTTP Server oficial](https://github.com/wokwi/esp32-http-server) e
