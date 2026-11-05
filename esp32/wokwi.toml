@@ -1,0 +1,8 @@
+[wokwi]
+version = 1
+firmware = ".pio/build/meta3/firmware.merged.bin"
+elf = ".pio/build/meta3/firmware.elf"
+
+[[net.forward]]
+from = "localhost:8180"
+to = "target:80"

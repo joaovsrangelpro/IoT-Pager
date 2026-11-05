@@ -74,3 +74,66 @@ python app.py
 ```
 
 Acesse `http://127.0.0.1:5000` no navegador.
+
+## ESP32-S3 — servidor de configurações
+
+A pasta `esp32/` contém um projeto independente do Flask, usando PlatformIO,
+Arduino e Wokwi. O `platformio.ini` original das aulas está preservado na raiz.
+O ambiente `meta3` mantém a plataforma pioarduino `55.03.30-2`, ESP32-S3,
+compilação release, USB CDC e flash de 16 MB. O filtro compila apenas `src/main.cpp`.
+Não depende de bibliotecas Arduino instaladas fora do projeto.
+
+```text
+esp32/
+├── platformio.ini       configuração de compilação
+├── partitions.csv      tabela oficial Arduino-ESP32 para 16 MB
+├── merge_firmware.py   combina bootloader, partições e aplicação
+├── diagram.json        placa ESP32-S3 com flash de 16 MB e serial USB
+├── wokwi.toml          firmware e encaminhamento da porta HTTP
+└── src/main.cpp        Wi-Fi, formulário HTTP e configurações NVS
+```
+
+Abra **a pasta `esp32/`** no VS Code com as extensões **PlatformIO IDE** e
+**Wokwi for VS Code**. No terminal do PlatformIO, compile:
+
+```bash
+pio run -e meta3
+```
+
+A compilação gera `.pio/build/meta3/firmware.bin`, `firmware.elf` e
+`firmware.merged.bin`. O script de merge usa os offsets reais do PlatformIO,
+e o Wokwi carrega a imagem completa. Binários e caches não são versionados.
+
+A plataforma das aulas pode emitir `No such option '--ng'` no relatório
+auxiliar de tamanho ao instalar versões recentes de `esp-idf-size`.
+Essa mensagem não impede o build: confira `[SUCCESS]`, a checagem principal
+de RAM/flash e a geração dos três arquivos acima.
+
+Na paleta de comandos, execute **Wokwi: Start Simulator**. Se solicitado,
+ative a licença com **Wokwi: Request a New License** e siga a autenticação
+no navegador. Com a simulação visível e o Wi-Fi conectado, abra
+`http://localhost:8180`. O TOML encaminha essa porta para a porta 80 do ESP32.
+
+Rotas do dispositivo:
+
+- `GET /`: formulário com os valores atuais.
+- `POST /config`: recebe `device_name` (1–32 caracteres) e `establishment_id`
+  (inteiro de 1 a 4294967295). Retorna 400 se inválido, 500 se a NVS falhar
+  ou redireciona para `/` após salvar.
+- `GET /status`: estado do Wi-Fi, nome e ID atuais em texto simples.
+
+Os valores padrão são `ESP32-01` e estabelecimento `1`. `Preferences` grava
+os dois campos juntos na chave `config` do namespace `pager` na NVS.
+O LittleFS permanece configurado como nas aulas, mas não é utilizado pelo firmware.
+
+Para testar persistência, salve novos valores, reinicie a placa dentro da
+mesma sessão e confira `/status`. Teste separadamente parar e abrir uma nova
+simulação: a preservação da flash entre sessões depende do simulador; se ele
+recarregar a imagem compilada, os valores voltam ao padrão. Não considere
+uma nova sessão equivalente a um reset da placa com a mesma flash.
+
+Referências: [Wokwi + PlatformIO](https://docs.wokwi.com/vscode/platformio),
+[ESP32 HTTP Server oficial](https://github.com/wokwi/esp32-http-server) e
+[Preferences](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/preferences.html).
+O diagrama foi criado conforme a documentação, adaptado para ESP32-S3;
+o firmware de configurações foi escrito para este projeto.
