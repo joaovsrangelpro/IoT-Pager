@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS public.iot_pager_queue_entry (
     party_size INTEGER NOT NULL,
     status public.iot_pager_queue_status NOT NULL DEFAULT 'waiting',
     joined_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lora_modem_id TEXT DEFAULT NULL,
+    served_at TIMESTAMPTZ DEFAULT NULL,
     CONSTRAINT iot_pager_queue_entry_party_size_positive
         CHECK (party_size > 0),
     CONSTRAINT iot_pager_queue_entry_user_id_fkey
@@ -36,6 +38,20 @@ CREATE TABLE IF NOT EXISTS public.iot_pager_queue_entry (
         REFERENCES public.iot_pager_establishment (id)
 );
 
+-- Add the columns to existing installations without changing stored rows.
+ALTER TABLE public.iot_pager_queue_entry
+    ADD COLUMN IF NOT EXISTS lora_modem_id TEXT DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS served_at TIMESTAMPTZ DEFAULT NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_user
     ON public.iot_pager_queue_entry (user_id, establishment_id)
     WHERE status = 'waiting';
+
+-- Average wait in minutes, considering only entries with a known service time:
+-- SELECT establishment_id,
+--        AVG(EXTRACT(EPOCH FROM (served_at - joined_at))) / 60
+--            AS average_wait_minutes
+-- FROM public.iot_pager_queue_entry
+-- WHERE status = 'served' AND served_at IS NOT NULL
+-- GROUP BY establishment_id
+-- ORDER BY establishment_id;
