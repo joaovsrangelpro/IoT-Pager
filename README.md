@@ -90,8 +90,13 @@ esp32/
 ├── merge_firmware.py   combina bootloader, partições e aplicação
 ├── diagram.json        placa ESP32-S3 com flash de 16 MB e serial USB
 ├── wokwi.toml          firmware e encaminhamento da porta HTTP
+├── MIGRACAO_ESP32S3.md placa física: ambiente esp32s3, Wi-Fi real e testes
+├── include/wifi_secrets.example.h  modelo de credenciais (copiar para wifi_secrets.h)
 └── src/main.cpp        Wi-Fi, formulário HTTP e configurações NVS
 ```
+
+Para gravar na placa física, use o ambiente padrão `esp32s3` (`pio run -e esp32s3 -t upload`)
+e siga [esp32/MIGRACAO_ESP32S3.md](esp32/MIGRACAO_ESP32S3.md). As instruções abaixo tratam do Wokwi.
 
 Abra **a pasta `esp32/`** no VS Code com as extensões **PlatformIO IDE** e
 **Wokwi for VS Code**. No terminal do PlatformIO, compile:

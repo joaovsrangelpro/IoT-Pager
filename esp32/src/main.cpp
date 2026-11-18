@@ -4,6 +4,16 @@
 #include <Preferences.h>
 #include <stdint.h>
 
+// Placa fisica: credenciais locais em include/wifi_secrets.h (fora do Git).
+// Wokwi (ambiente meta3): rede simulada aberta Wokwi-GUEST no canal 6.
+#ifdef PAGER_PLACA_FISICA
+#if __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#else
+#warning "include/wifi_secrets.h ausente: o Wi-Fi nao sera conectado."
+#endif
+#endif
+
 WebServer server(80);
 Preferences preferences;
 
@@ -89,8 +99,22 @@ void carregarConfiguracoes() {
 
 void conectarWiFi() {
   WiFi.mode(WIFI_STA);
+#ifdef PAGER_PLACA_FISICA
+#ifndef WIFI_SSID
+  Serial.println("Wi-Fi nao configurado: crie include/wifi_secrets.h a partir de "
+                 "include/wifi_secrets.example.h e grave o firmware novamente.");
+  return;
+#else
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Conectando ao Wi-Fi \"");
+  Serial.print(WIFI_SSID);
+  Serial.print("\"");
+#endif
+#else
   WiFi.begin("Wokwi-GUEST", "", 6);
   Serial.print("Conectando ao Wi-Fi");
+#endif
   unsigned long started = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
     delay(250);
@@ -101,7 +125,29 @@ void conectarWiFi() {
     Serial.print("IP: ");
     Serial.println(WiFi.localIP());
   } else {
+#ifdef PAGER_PLACA_FISICA
+    Serial.print(" timeout (status ");
+    Serial.print(static_cast<int>(WiFi.status()));
+    Serial.println("). Verifique SSID, senha e se a rede e 2,4 GHz; "
+                   "novas tentativas continuam em segundo plano.");
+#else
     Serial.println(" timeout. Verifique a rede simulada e o gateway.");
+#endif
+  }
+}
+
+// Em rede real o Wi-Fi pode cair ou conectar depois do timeout do setup:
+// registra cada mudanca e imprime o IP obtido.
+void acompanharWiFi() {
+  static bool conectadoAntes = WiFi.status() == WL_CONNECTED;
+  bool conectado = WiFi.status() == WL_CONNECTED;
+  if (conectado == conectadoAntes) return;
+  conectadoAntes = conectado;
+  if (conectado) {
+    Serial.print("Wi-Fi conectado. IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("Wi-Fi desconectado; tentando reconectar.");
   }
 }
 
@@ -196,11 +242,22 @@ void setup() {
   server.on("/status", HTTP_GET, mostrarStatus);
   server.on("/restart", HTTP_POST, reiniciarDispositivo);
   server.begin();
+#ifdef PAGER_PLACA_FISICA
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("HTTP na porta 80. Acesse: http://");
+    Serial.print(WiFi.localIP());
+    Serial.println("/");
+  } else {
+    Serial.println("HTTP na porta 80. O IP sera exibido quando o Wi-Fi conectar.");
+  }
+#else
   Serial.println("HTTP na porta 80. No Mac: http://localhost:8180");
+#endif
 }
 
 void loop() {
   server.handleClient();
+  acompanharWiFi();
   // Aguarda a resposta HTTP sair antes de reiniciar o microcontrolador.
   if (restartRequested && millis() - restartRequestedAt >= 1000) {
     Serial.println("Executando ESP.restart()...");
