@@ -30,7 +30,7 @@ constexpr uint8_t kHelloType = 0x81;
 constexpr size_t kHelloSize = 11;
 constexpr uint8_t kUplinkPort = 10;
 
-enum class QueueStatus : uint8_t { Waiting = 0, Served = 1, Cancelled = 2, Available = 3 };
+enum class QueueStatus : uint8_t { Waiting = 0, Served = 1, Cancelled = 2, Available = 3, Unavailable = 4 };
 
 struct QueueUpdate {
   uint32_t establishmentId;
@@ -64,6 +64,7 @@ struct Snapshot {
   uint8_t waitMinutes;
   uint32_t serverEpoch;
   uint16_t servedAge;
+  uint16_t callTimeout;
   uint32_t nonce;
   QueueStatus status;
 };

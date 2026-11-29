@@ -18,9 +18,10 @@ bool startsWith(const char *text, const char *prefix) {
 }  // namespace
 
 void LoraModem::begin(HardwareSerial &serial, int rxPin, int txPin,
-                      RxHandler onRx) {
+                      RxHandler onRx, bool allowNetwork) {
   serial_ = &serial;
   onRx_ = onRx;
+  allowNetwork_ = allowNetwork;
   serial_->begin(9600, SERIAL_8N1, rxPin, txPin);
   devEui_[0] = '\0';
   joinFailures_ = 0;
@@ -35,8 +36,9 @@ void LoraModem::end() {
 
 void LoraModem::restart() {
   attempts_ = 0;
-  lineLength_ = 0;
-  classChanged_ = false;
+  line_.reset();
+  lastRxAt_ = 0;
+  classChanged_ = awaitingClassSet_ = false;
   enter(Phase::Probing);
 }
 
@@ -69,33 +71,19 @@ void LoraModem::send(const char *command, unsigned long timeoutMs) {
 bool LoraModem::sendHex(uint8_t port, const char *hex) {
   if (phase_ != Phase::Joined || waiting_) return false;
   char command[96];
-  snprintf(command, sizeof(command), "AT+SENDB=%u:%s", port, hex);
+  int size = snprintf(command, sizeof(command), "AT+SENDB=%u:%s", port, hex);
+  if (size < 0 || size >= int(sizeof(command))) return false;
   send(command, 10000);
   return true;
 }
 
-void LoraModem::injectLine(const char *line) {
-  char copy[sizeof(line_)];
-  strlcpy(copy, line, sizeof(copy));
-  handleLine(copy);
-}
-
 void LoraModem::loop() {
-  if (!serial_ || phase_ == Phase::Off) return;
-  // Le no maximo o que ja chegou: nunca espera dentro do loop.
-  while (serial_->available()) {
-    int c = serial_->read();
-    if (c == '\n' || c == '\r') {
-      if (lineLength_ == 0) continue;
-      line_[lineLength_] = '\0';
-      lineLength_ = 0;
-      handleLine(line_);
-    } else if (lineLength_ < sizeof(line_) - 1) {
-      line_[lineLength_++] = char(c);
-    } else {
-      lineLength_ = 0;  // linha longa demais: descarta
-      Serial.println("[LoRa] linha do modem longa demais; descartada.");
-    }
+  if (!serial_ || phase_ == Phase::Off || phase_ == Phase::NoModem) return;
+  // Limite de trabalho por passagem, mesmo sob ruído contínuo na UART.
+  for (unsigned bytes = 0; bytes < 192 && serial_->available(); ++bytes) {
+    auto outcome = line_.feed(char(serial_->read()));
+    if (outcome == LineResult::Ready) handleLine(line_.data());
+    else if (outcome == LineResult::Discarded) ++invalidLines_;
   }
   unsigned long now = millis();
   if (waiting_ && now - sentAt_ >= timeoutMs_) {
@@ -103,7 +91,8 @@ void LoraModem::loop() {
     handleTimeout();
   }
   if (phase_ == Phase::JoinBackoff && now - phaseAt_ >= joinBackoffMs(joinFailures_)) {
-    enter(Phase::CheckingJoin);
+    classChanged_ = awaitingClassSet_ = false;
+    enter(Phase::CheckingClass);
   }
 }
 
@@ -122,12 +111,12 @@ void LoraModem::handleTimeout() {
       }
       break;
     case Phase::ReadingEui:
-    case Phase::CheckingClass:
-      // Continua sem o dado: o DevEUI so serve para diagnostico/registro.
-      enter(phase_ == Phase::ReadingEui ? Phase::CheckingClass : Phase::CheckingJoin);
+      enter(allowNetwork_ ? Phase::CheckingClass : Phase::Identified);
       break;
+    case Phase::CheckingClass:
     case Phase::CheckingJoin:
-      enter(Phase::Joining);
+      ++joinFailures_;
+      enter(Phase::JoinBackoff);
       break;
     case Phase::Joining:
       joinFailures_++;
@@ -152,16 +141,15 @@ void LoraModem::handleLine(char *line) {
 
   if (startsWith(line, "RX:")) {
     pager::RxFrame frame;
-    if (pager::parseRxLine(line, frame)) {
-      lastRssi_ = frame.rssi;
-      lastSnr_ = frame.snr;
-      lastRxAt_ = millis();
+    if (!pager::parseRxLine(line, frame)) {
+      ++invalidLines_;
+      return;
     }
-    Serial.printf("[LoRa] < %s\n", line);
-    if (onRx_) onRx_(line);
+    lastRssi_ = frame.rssi;
+    lastRxAt_ = millis();
+    if (onRx_) onRx_(frame);
     return;
   }
-  Serial.printf("[LoRa] < %s\n", line);
 
   switch (phase_) {
     case Phase::Probing:
@@ -170,9 +158,9 @@ void LoraModem::handleLine(char *line) {
     case Phase::ReadingEui: {
       if (pager::normalizeDevEui(line, devEui_)) {
         Serial.printf("[LoRa] DevEUI: %s\n", devEui_);
-        enter(Phase::CheckingClass);
+        enter(allowNetwork_ ? Phase::CheckingClass : Phase::Identified);
       } else if (startsWith(line, "AT_")) {
-        enter(Phase::CheckingClass);  // erro: segue sem DevEUI
+        enter(allowNetwork_ ? Phase::CheckingClass : Phase::Identified);  // erro: segue sem DevEUI
       }
       break;
     }
@@ -183,14 +171,15 @@ void LoraModem::handleLine(char *line) {
         // Classe C: o pager escuta continuamente e recebe a fila sem
         // precisar transmitir antes (na classe A so recebe apos um uplink).
         if (!classChanged_) {
-          classChanged_ = true;
+          classChanged_ = awaitingClassSet_ = true;
           send("AT+CLASS=C", kCommandTimeoutMs);
         }
-      } else if (startsWith(line, "AT_OK") && classChanged_) {
-        Serial.println("[LoRa] classe ajustada para C.");
-        enter(Phase::CheckingJoin);
+      } else if (startsWith(line, "AT_OK") && awaitingClassSet_) {
+        awaitingClassSet_ = false;
+        send("AT+CLASS=?", kCommandTimeoutMs);  // só segue após confirmação C
       } else if (startsWith(line, "AT_") && !startsWith(line, "AT_OK")) {
-        enter(Phase::CheckingJoin);
+        ++joinFailures_;
+        enter(Phase::JoinBackoff);
       }
       break;
     case Phase::CheckingJoin:
@@ -231,6 +220,7 @@ const char *LoraModem::phaseText() const {
     case Phase::Off: return "desligado";
     case Phase::Probing: return "detectando modem";
     case Phase::ReadingEui: return "lendo DevEUI";
+    case Phase::Identified: return "UART detectada; rádio desabilitado";
     case Phase::CheckingClass: return "conferindo classe";
     case Phase::CheckingJoin: return "conferindo rede";
     case Phase::Joining: return "conectando (JOIN)";

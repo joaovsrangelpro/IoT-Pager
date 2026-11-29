@@ -45,13 +45,16 @@ O schema local serve para bancos isolados de desenvolvimento.
 
 O campo **Pager** recebe o `device_id` do TTN, como na etiqueta do modem.
 O Flask calcula a fila em uma leitura e devolve payloads binários v2.
-O Node-RED encaminha MQTT entre Flask e TTN. O ESP32 recebe LoRaWAN
+O Node-RED inicia em dry-run e encaminha MQTT ao TTN quando habilitado. A chamada usa 120 segundos por padrão, definidos no Flask. O ESP32 recebe LoRaWAN
 em classe C e controla display, LED e vibração. O Grafana consulta o PostgreSQL.
 
 - [DEPLOYMENT.md](DEPLOYMENT.md) contém configuração Flask, Node-RED, MQTT, TTN e Grafana.
 - [PROTOCOL.md](PROTOCOL.md) documenta a porta 10, os formatos binários e a migração v1.
 - [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md) contém GPIO, diagnóstico e testes físicos.
-- [INTEGRATION_REPORT.md](INTEGRATION_REPORT.md) registra auditoria, testes e pendências.
+- [INTEGRATION_REPORT.md](INTEGRATION_REPORT.md) registra a integração de referência.
+- [RELIABILITY_REPORT.md](RELIABILITY_REPORT.md) registra correções e validação de software.
+- [MEMORY_BUDGET.md](MEMORY_BUDGET.md) reúne orçamento e comandos de medição.
+- [INTEGRATION_READINESS.md](INTEGRATION_READINESS.md) centraliza os parâmetros e as confirmações pendentes.
 
 ## ESP32-S3 — servidor de configurações
 
@@ -101,10 +104,11 @@ Rotas do dispositivo:
 
 - `GET /`: formulário com os valores atuais.
 - `POST /config`: recebe `device_name` (1–32 caracteres) e `establishment_id`
-  (BIGINT positivo), além de `establishment_name` e `qr_url` opcionais. Retorna 400 se inválido, 500 se a NVS falhar
+  (BIGINT positivo), além de `establishment_name`, `qr_url` do Telegram e habilitação LoRaWAN. Retorna 400 se inválido, 500 se a NVS falhar
   ou redireciona para `/` após salvar.
 - `GET /status`: estado do Wi-Fi, nome e ID atuais em texto simples. O cabeçalho
   `X-Uptime-Ms` informa o tempo desde o boot para conferir a reinicialização.
+- `GET /resources`: uso de memória, maior bloco contíguo, stacks, flash e causa de reset.
 - `POST /restart`: responde e agenda `ESP.restart()` após um segundo, sem apagar NVS.
 
 Os valores padrão são `ESP32-01` e estabelecimento `1`. `Preferences` grava

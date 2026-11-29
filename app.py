@@ -15,6 +15,7 @@ import queue_radio
 
 
 app = Flask(__name__)
+app.config.update(MAX_CONTENT_LENGTH=16384, MAX_FORM_MEMORY_SIZE=16384, MAX_FORM_PARTS=16)
 
 
 @app.route("/")
@@ -633,9 +634,13 @@ def snapshot_response(bindings):
     connection = None
     try:
         connection = db.connect_db()
+        connection.execute("SET TRANSACTION READ ONLY")
+        connection.execute("SET LOCAL statement_timeout = '4s'")
         response = jsonify(queue_radio.snapshot(connection, bindings))
         response.headers["Cache-Control"] = "no-store"
         return response
+    except ValueError as exc:
+        abort(503, description=str(exc))
     except (psycopg.Error, RuntimeError):
         abort(503, description="A leitura da fila está temporariamente indisponível.")
     finally:

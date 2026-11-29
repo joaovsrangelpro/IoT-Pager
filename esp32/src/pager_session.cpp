@@ -14,6 +14,11 @@ void Session::disconnect() {
   linkLost_ = true;
 }
 
+void Session::tick(uint32_t now) {
+  if (latest_.serverEpoch && now - receivedAt_ >= kQueueStaleMs) linkLost_ = true;
+  if (now - alertStartedAt_ >= alertDuration_) alertDuration_ = 0;
+}
+
 uint32_t Session::clock(uint32_t now) const {
   return anchorEpoch_ ? anchorEpoch_ + (now - clockAt_) / 1000 : 0;
 }
@@ -42,7 +47,7 @@ bool Session::accept(const Snapshot &message, uint32_t now, uint32_t trustedEpoc
     if (trustedEpoch && uint64_t(trustedEpoch) + 1 > upper) upper = uint64_t(trustedEpoch) + 1;
     if (uint64_t(message.serverEpoch) + 1 > upper) upper = uint64_t(message.serverEpoch) + 1;
     uint64_t age = upper - message.serverEpoch + message.servedAge;
-    uint32_t remaining = age < kCallSeconds ? (kCallSeconds - age) * 1000 : 0;
+    uint32_t remaining = age < message.callTimeout ? (message.callTimeout - age) * 1000 : 0;
     if (alertedEntry_ == message.entryId && remaining > alertRemaining(now)) {
       remaining = alertRemaining(now);
     }
@@ -76,6 +81,7 @@ Screen Session::screen(uint32_t now) const {
     case QueueStatus::Cancelled:
       return now - cancelledAt_ < 12000 ? Screen::Cancelled : Screen::Available;
     case QueueStatus::Available: return Screen::Available;
+    case QueueStatus::Unavailable: return Screen::Unavailable;
   }
   return Screen::Stale;
 }

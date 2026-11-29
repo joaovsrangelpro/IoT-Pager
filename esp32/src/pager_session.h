@@ -4,7 +4,6 @@
 
 namespace pager {
 
-constexpr uint32_t kCallSeconds = 300;
 constexpr uint32_t kSyncWindowMs = 45000;
 #ifndef PAGER_STALE_MINUTES
 #define PAGER_STALE_MINUTES 35
@@ -12,12 +11,14 @@ constexpr uint32_t kSyncWindowMs = 45000;
 static_assert(PAGER_STALE_MINUTES >= 5 && PAGER_STALE_MINUTES <= 1440);
 constexpr uint32_t kQueueStaleMs = PAGER_STALE_MINUTES * 60000UL;
 
-enum class Screen { Connecting, Available, Waiting, Called, Cancelled, Stale };
+enum class Screen { Connecting, Available, Waiting, Called, Cancelled, Stale, Unavailable };
 
 class Session {
  public:
   void challenge(uint32_t nonce, uint32_t now);
   void disconnect();
+  void tick(uint32_t now);
+  void invalidate() { linkLost_ = true; }
   bool accept(const Snapshot &message, uint32_t now, uint32_t trustedEpoch = 0);
   Screen screen(uint32_t now) const;
   uint32_t clock(uint32_t now) const;

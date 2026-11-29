@@ -1,6 +1,11 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include <esp_heap_caps.h>
+#include <esp_flash.h>
+#include <esp_ota_ops.h>
+#include <esp_sntp.h>
+
+#include "bounded_web_server.h"
 #include <Preferences.h>
 #include <esp_mac.h>
 #include <esp_system.h>
@@ -44,7 +49,7 @@ enum class DeviceMode : uint8_t {
   ERROR,
 };
 
-WebServer server(80);
+BoundedWebServer server(80);
 Preferences preferences;
 LoraModem modem;
 
@@ -52,6 +57,7 @@ String deviceName = "ESP32-01";
 String establishmentName, qrUrl;
 uint64_t establishmentId = 1;
 bool nvsAvailable = false;
+bool radioEnabled = false;
 bool configSaved = false;  // nome e estabelecimento ja gravados na NVS
 bool restartRequested = false;
 unsigned long restartRequestedAt = 0;
@@ -93,10 +99,69 @@ RTC_NOINIT_ATTR uint32_t crashMagic;
 RTC_NOINIT_ATTR uint32_t crashCount;
 bool crashCountCleared = false;
 
-String serialLine;
+LineBuffer<160> serialLine;
+uint32_t uplinks = 0, rxAccepted = 0, rxRejected = 0, reconnects = 0;
+bool displayTest = false;
+bool memoryTrace = false;
+uint32_t lastMemorySample = 0;
+constexpr uint32_t kInternalByteHeap = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+
+const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_EXT: return "externo";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "task watchdog";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP: return "deep sleep";
+    default: return "outro";
+  }
+}
+
+void resourceStatus(char *buffer, size_t size) {
+  uint32_t flashPhysical = 0;
+  esp_flash_get_physical_size(nullptr, &flashPhysical);
+  const auto *partition = esp_ota_get_running_partition();
+  snprintf(buffer, size,
+           "reset=%s flash_config=%lu flash_fisica=%lu app_particao=%lu cpu_mhz=%lu psram_init=%u psram_total=%lu psram_livre=%lu "
+           "heap8_total=%zu heap8_livre=%zu interno_total=%zu interno_livre=%zu interno_min=%zu bloco_max=%zu "
+           "stack_loop=%lu stack_tela=%lu stack_saidas=%lu reconexoes_lora=%lu uplinks_uart=%lu rx_ok=%lu rx_rejeitados=%lu "
+           "uart_invalidas=%lu tela_refresh=%lu tela_falhas=%lu motor_habilitado=%u\n",
+           resetReason(), static_cast<unsigned long>(ESP.getFlashChipSize()),
+           static_cast<unsigned long>(flashPhysical),
+           static_cast<unsigned long>(partition ? partition->size : 0),
+           static_cast<unsigned long>(ESP.getCpuFreqMHz()), unsigned(psramFound()),
+           static_cast<unsigned long>(ESP.getPsramSize()), static_cast<unsigned long>(ESP.getFreePsram()),
+           heap_caps_get_total_size(MALLOC_CAP_8BIT), heap_caps_get_free_size(MALLOC_CAP_8BIT),
+           heap_caps_get_total_size(kInternalByteHeap), heap_caps_get_free_size(kInternalByteHeap),
+           heap_caps_get_minimum_free_size(kInternalByteHeap), heap_caps_get_largest_free_block(kInternalByteHeap),
+           static_cast<unsigned long>(uxTaskGetStackHighWaterMark(nullptr)),
+           static_cast<unsigned long>(tela::stackFree()), static_cast<unsigned long>(outputs::stackFree()),
+           static_cast<unsigned long>(reconnects), static_cast<unsigned long>(uplinks),
+           static_cast<unsigned long>(rxAccepted), static_cast<unsigned long>(rxRejected),
+           static_cast<unsigned long>(modem.invalidLines()), static_cast<unsigned long>(tela::updates()),
+           static_cast<unsigned long>(tela::failures()), unsigned(kMotorEnabled));
+}
+
+void imprimirRecursos() {
+  char buffer[640];
+  resourceStatus(buffer, sizeof(buffer));
+  Serial.print(buffer);
+}
+
+void mostrarRecursos() {
+  char buffer[640];
+  resourceStatus(buffer, sizeof(buffer));
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain; charset=utf-8", buffer);
+}
+
 
 bool lerId(const String &text, uint64_t &value) {
-  if (text.isEmpty()) return false;
+  if (text.isEmpty() || text.length() > 19) return false;
   uint64_t number = 0;
   for (size_t i = 0; i < text.length(); i++) {
     if (text[i] < '0' || text[i] > '9') return false;
@@ -164,10 +229,17 @@ void salvarModo(bool lora) {
 
 bool urlValida(const String &url) {
   if (url.isEmpty()) return true;
-  if (!url.startsWith("https://") || url.length() <= 8 || url.length() > 60) return false;
-  if (!isalnum(static_cast<unsigned char>(url[8]))) return false;
-  for (size_t i = 8; i < url.length(); i++) {
-    if (url[i] < 33 || url[i] > 126 || url[i] == '@') return false;
+  if (url.length() > 60) return false;
+  size_t start = 0;
+  if (url.startsWith("https://t.me/")) start = 13;
+  else if (url.startsWith("https://telegram.me/")) start = 20;
+#ifdef PAGER_ALLOW_QR_TEST_URL
+  else if (url.startsWith("https://example.test/")) start = 21;
+#endif
+  if (!start || start == url.length()) return false;
+  for (size_t i = start; i < url.length(); ++i) {
+    unsigned char c = url[i];
+    if (!c || (!isalnum(c) && !strchr("_-./?=&+", c))) return false;
   }
   return true;
 }
@@ -182,7 +254,9 @@ void carregarConfiguracoes() {
     Serial.println("NVS sem configuracao; usando valores padrao.");
     return;
   }
-  String saved = preferences.getString("config", "");
+  char stored[341];
+  if (!preferences.getString("config", stored, sizeof(stored))) return;
+  String saved(stored);
   int separator = saved.indexOf('\n');
   uint64_t savedId;
   int nameEnd = saved.indexOf('\n', separator + 1);
@@ -198,7 +272,9 @@ void carregarConfiguracoes() {
   establishmentId = savedId;
   if (placeEnd >= 0) {
     String place = saved.substring(nameEnd + 1, placeEnd);
-    String url = saved.substring(placeEnd + 1);
+    int urlEnd = saved.indexOf('\n', placeEnd + 1);
+    String url = urlEnd < 0 ? saved.substring(placeEnd + 1) : saved.substring(placeEnd + 1, urlEnd);
+    radioEnabled = urlEnd >= 0 && saved.substring(urlEnd + 1) == "1";
     if (nomeValido(place)) establishmentName = place;
     if (urlValida(url)) qrUrl = url;
   }
@@ -208,9 +284,19 @@ void carregarConfiguracoes() {
 
 void carregarEstadoExtra() {
   if (nvsAvailable) {
-    wifiSsid = preferences.getString("wifi_ssid", "");
-    wifiPassword = preferences.getString("wifi_pass", "");
-    apPassword = preferences.getString("ap_pass", "");
+    char stored[97];
+    if (preferences.isKey("wifi") && preferences.getString("wifi", stored, sizeof(stored))) {
+      char *split = strchr(stored, '\n');
+      if (split) {
+        *split = '\0';
+        wifiSsid = stored;
+        wifiPassword = split + 1;
+      }
+    } else {
+      if (preferences.isKey("wifi_ssid") && preferences.getString("wifi_ssid", stored, 33)) wifiSsid = stored;
+      if (preferences.isKey("wifi_pass") && preferences.getString("wifi_pass", stored, 64)) wifiPassword = stored;
+    }
+    if (preferences.isKey("ap_pass") && preferences.getString("ap_pass", stored, 9)) apPassword = stored;
   }
 #if defined(PAGER_PLACA_FISICA) && defined(WIFI_SSID)
   if (wifiSsid.isEmpty()) {
@@ -236,7 +322,7 @@ void carregarEstadoExtra() {
 // ---------------------------------------------------------------- Wi-Fi
 
 void entrarErro(const String &title, const String &detail, DeviceMode retryMode);
-void tratarDownlink(const char *line);
+void tratarDownlink(const pager::RxFrame &frame);
 
 bool temRede() {
 #ifdef PAGER_PLACA_FISICA
@@ -264,8 +350,8 @@ void abrirSoftAp() {
     return;
   }
   apActive = true;
-  Serial.printf("SoftAP \"%s\" ativo. Senha: %s  Acesse: http://%s/\n",
-                apSsid.c_str(), apPassword.c_str(),
+  Serial.printf("SoftAP \"%s\" ativo. Acesse: http://%s/\n",
+                apSsid.c_str(),
                 WiFi.softAPIP().toString().c_str());
 }
 
@@ -304,7 +390,7 @@ String redeAtual() {
 
 void entrarWifi() {
   outputs::set(outputs::Mode::Off);
-  diagnosticScreen = false;
+  diagnosticScreen = displayTest = false;
   diagnostics = false;
   queueSession = {};
   modem.end();
@@ -316,9 +402,8 @@ void entrarWifi() {
   conectarWiFi();
   if (!temRede()) abrirSoftAp();
   iniciarServidor();
-  // O modem tambem roda no modo Wi-Fi: mostra o DevEUI na pagina e ja
-  // conecta na rede LoRaWAN antes da troca de modo.
-  modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  // No Wi-Fi, a UART identifica o dispositivo sem instruir o modem a transmitir.
+  modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink, false);
   Serial.printf("Modo: %s\n", modeText(mode));
 }
 
@@ -336,54 +421,63 @@ void entrarErro(const String &title, const String &detail, DeviceMode retryMode)
 
 // ---------------------------------------------------------------- LoRa
 
-bool lerSnapshot(const char *line, pager::Snapshot &snapshot) {
-  pager::RxFrame frame;
-  if (!pager::parseRxLine(line, frame)) {
-    Serial.println("[Fila] linha RX mal formada.");
-    return false;
-  }
-  auto result = pager::decodeSnapshot(frame, establishmentId, snapshot);
-  if (result != pager::DecodeResult::Ok) {
-    Serial.printf("[Fila] mensagem rejeitada: %s.\n", pager::decodeResultText(result));
-  }
-  return result == pager::DecodeResult::Ok;
-}
-
 void atualizarSaidas(unsigned long now) {
   if (mode != DeviceMode::LORA_OPERATION) return;
   using outputs::Mode;
   if (modem.phase() != LoraModem::Phase::Joined) outputs::set(Mode::Off);
   else if (queueSession.screen(now) == pager::Screen::Called) {
-    outputs::set(Mode::Called, queueSession.alertRemaining(now));
+    outputs::setAt(Mode::Called, queueSession.alertRemaining(now), now);
   } else if (queueSession.screen(now) == pager::Screen::Waiting) {
     outputs::set(Mode::Waiting, 5000);
   } else outputs::set(Mode::Off);
 }
 
-void tratarDownlink(const char *line) {
+void rejeitarDownlink(const pager::RxFrame &frame, const char *reason) {
+  ++rxRejected;
+  static uint32_t lastReport = 0;
+  uint32_t now = millis();
+  if (rxRejected == 1 || now - lastReport >= 2000) {
+    Serial.printf("[RX] rejeitado port=%d bytes=%u motivo=%s total=%lu\n", frame.port,
+                  unsigned(frame.size), reason, static_cast<unsigned long>(rxRejected));
+    lastReport = now;
+  }
+}
+
+void tratarDownlink(const pager::RxFrame &frame) {
   if (mode != DeviceMode::LORA_OPERATION || modem.phase() != LoraModem::Phase::Joined) return;
   pager::Snapshot snapshot;
-  if (!lerSnapshot(line, snapshot)) return;
-  unsigned long now = millis();
-  if (!queueSession.accept(snapshot, now, horaValida() ? uint32_t(time(nullptr)) : 0)) {
-    Serial.println("[Fila] mensagem fora da sessão, duplicada ou antiga.");
+  auto result = pager::decodeSnapshot(frame, establishmentId, snapshot);
+  if (result != pager::DecodeResult::Ok) {
+    rejeitarDownlink(frame, pager::decodeResultText(result));
+    if (frame.port == pager::kDownlinkPort && result != pager::DecodeResult::OtherEstablishment) {
+      queueSession.invalidate();
+      outputs::set(outputs::Mode::Off);
+    }
     return;
   }
+  unsigned long now = millis();
+  if (!queueSession.accept(snapshot, now, horaValida() ? uint32_t(time(nullptr)) : 0)) {
+    rejeitarDownlink(frame, "sessão, timestamp ou ordem");
+    return;
+  }
+  ++rxAccepted;
   syncAttempts = 0;
   atualizarSaidas(now);
-  Serial.printf("[Fila] entrada %llu: posição %u, %s.\n",
+  Serial.printf("[RX] epoch=%lu port=%d bytes=%u entrada=%llu pos=%u estado=%s\n",
+                static_cast<unsigned long>(snapshot.serverEpoch), frame.port, unsigned(frame.size),
                 static_cast<unsigned long long>(snapshot.entryId), snapshot.position,
                 pager::statusText(snapshot.status));
 }
 
 void entrarLora() {
   outputs::set(outputs::Mode::Off);
-  diagnostics = diagnosticScreen = false;
+  diagnostics = diagnosticScreen = displayTest = false;
   queueSession = {};
   wasJoined = joinedBefore = false;
   syncAttempts = 0;
   server.stop();
   serverStarted = false;
+  if (esp_sntp_enabled()) esp_sntp_stop();
   WiFi.softAPdisconnect(true);
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
@@ -391,11 +485,8 @@ void entrarLora() {
   mode = DeviceMode::LORA_OPERATION;
   salvarModo(true);
   helloSent = false;
-  // Se o modem ja foi iniciado no modo Wi-Fi, mantem a sessao em andamento.
-  if (modem.phase() == LoraModem::Phase::Off ||
-      modem.phase() == LoraModem::Phase::NoModem) {
-    modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
-  }
+  modem.end();
+  modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink, true);
   Serial.printf("Modo: %s (Wi-Fi desligado)\n", modeText(mode));
 }
 
@@ -405,6 +496,7 @@ void enviarPresenca(uint8_t reason) {
   char hex[2 * pager::kPresenceSize + 1];
   pager::encodePresenceHex(establishmentId, nonce, reason, hex);
   if (modem.sendHex(pager::kUplinkPort, hex)) {
+    ++uplinks;
     helloSent = true;
     lastHelloAt = millis();
     queueSession.challenge(nonce, lastHelloAt);
@@ -438,6 +530,7 @@ TelaLora dadosTela(const pager::Session &session, pager::Screen screen, unsigned
   info.clock = horario(session.clock(now) ? session.clock(now) :
                        (horaValida() ? uint32_t(time(nullptr)) : 0));
   info.servedAt = horario(snapshot.serverEpoch - snapshot.servedAge);
+  info.callTimeout = snapshot.callTimeout;
   info.remainingMinutes = (session.alertRemaining(now) + 59999) / 60000;
   return info;
 }
@@ -457,6 +550,7 @@ String textoEnlace() {
 
 void atualizarTela() {
   unsigned long now = millis();
+  if (displayTest) return;
   if (diagnosticScreen) {
     auto info = dadosTela(testSession, testScreen, now);
     info.link = "DIAGNÓSTICO";
@@ -465,7 +559,8 @@ void atualizarTela() {
       info.groups = 6;
       info.waitMinutes = 8;
       info.servedAt = "12:00";
-      info.remainingMinutes = 4;
+      info.remainingMinutes = 2;
+      info.callTimeout = 120;
     }
     tela::showLora(info);
     return;
@@ -519,10 +614,13 @@ void mostrarPagina() {
 <input name="establishment_name" maxlength="32" value=")HTML";
   page += escaparHtml(establishmentName);
   page += R"HTML("></label></p>
-<p><label>Link oficial para QR Code (HTTPS, opcional):<br>
+<p><label>Link público do Telegram para o QR Code (HTTPS, opcional):<br>
 <input name="qr_url" type="url" maxlength="60" value=")HTML";
   page += escaparHtml(qrUrl);
   page += R"HTML("></label></p>
+<p><label><input type="checkbox" name="radio_enabled" value="1")HTML";
+  if (radioEnabled) page += " checked";
+  page += R"HTML(> Habilitar LoRaWAN após conferir região, perfil de rádio e classe C</label></p>
 <button type="submit">Salvar configurações</button>
 </form>
 <h2>Rede Wi-Fi do estabelecimento</h2>
@@ -552,7 +650,7 @@ void mostrarPagina() {
 </form>
 <p>No modo LoRa o Wi-Fi é desligado. Para voltar, segure o botão central do
 joystick por 3 segundos ou envie <code>wifi</code> pela serial USB.</p>
-<p><a href="/status">Ver estado do dispositivo</a></p>
+<p><a href="/status">Ver estado do dispositivo</a> · <a href="/resources">Memória e diagnóstico</a></p>
 <form method="post" action="/restart">
 <button type="submit">Reiniciar ESP32</button>
 </form>
@@ -579,10 +677,11 @@ void receberConfiguracoes() {
   newPlace.trim();
   newUrl.trim();
   if ((!newPlace.isEmpty() && !nomeValido(newPlace)) || !urlValida(newUrl)) {
-    server.send(400, "text/plain; charset=utf-8", "Informe um nome válido e um link HTTPS de até 60 bytes.");
+    server.send(400, "text/plain; charset=utf-8", "Informe um nome válido e um link público HTTPS do Telegram de até 60 bytes.");
     return;
   }
-  String saved = String(newId) + "\n" + newName + "\n" + newPlace + "\n" + newUrl;
+  bool allowRadio = server.arg("radio_enabled") == "1";
+  String saved = String(newId) + "\n" + newName + "\n" + newPlace + "\n" + newUrl + "\n" + (allowRadio ? "1" : "0");
   if (!nvsAvailable || preferences.putString("config", saved) != saved.length()) {
     Serial.println("Falha ao salvar configuracoes na NVS.");
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar configurações na NVS.");
@@ -593,6 +692,7 @@ void receberConfiguracoes() {
   establishmentId = newId;
   establishmentName = newPlace;
   qrUrl = newUrl;
+  radioEnabled = allowRadio;
   configSaved = true;
   Serial.println("Configuracoes salvas na NVS.");
   Serial.print("Dispositivo salvo: ");
@@ -606,7 +706,8 @@ void receberConfiguracoes() {
 void receberWifi() {
   String ssid = server.arg("ssid");
   String password = server.arg("password");
-  if (ssid.isEmpty() || ssid.length() > 32) {
+  if (ssid.isEmpty() || ssid.length() > 32 || ssid.indexOf('\n') >= 0 ||
+      ssid.indexOf('\r') >= 0 || strlen(ssid.c_str()) != ssid.length()) {
     server.send(400, "text/plain; charset=utf-8", "Informe um SSID de 1 a 32 bytes.");
     return;
   }
@@ -615,12 +716,13 @@ void receberWifi() {
                 "A senha deve ter de 8 a 63 caracteres, ou ficar vazia para rede aberta.");
     return;
   }
-  bool saved = nvsAvailable && preferences.putString("wifi_ssid", ssid) == ssid.length();
-  if (saved && password.length()) {
-    saved = preferences.putString("wifi_pass", password) == password.length();
-  } else if (saved && preferences.isKey("wifi_pass")) {
-    saved = preferences.remove("wifi_pass");  // rede aberta
+  if (password.indexOf('\n') >= 0 || password.indexOf('\r') >= 0 ||
+      strlen(password.c_str()) != password.length()) {
+    server.send(400, "text/plain; charset=utf-8", "Senha com caracteres inválidos.");
+    return;
   }
+  String entry = ssid + "\n" + password;
+  bool saved = nvsAvailable && preferences.putString("wifi", entry) == entry.length();
   if (!saved) {
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar a rede na NVS.");
     return;
@@ -638,9 +740,9 @@ void receberWifi() {
 }
 
 void ativarLora() {
-  if (!configSaved) {
+  if (!configSaved || !radioEnabled) {
     server.send(409, "text/plain; charset=utf-8",
-                "Salve o nome do dispositivo e o ID do estabelecimento antes de ativar o LoRa.");
+                "Salve a configuração e habilite o LoRaWAN após verificar o perfil de rádio.");
     return;
   }
   server.send(200, "text/plain; charset=utf-8",
@@ -724,7 +826,7 @@ void testeSerial(const String &command) {
       (mode == DeviceMode::WIFI_CONFIG || mode == DeviceMode::WIFI_CONNECTED)) {
     diagnostics = true;
     diagnosticAt = millis();
-    Serial.println("[Diag] habilitado por 120 s. Comandos: display, botao, motor, led, uart, sync, RX:<...>, tela 0..5.");
+    Serial.println("[Diag] habilitado por 120 s. Comandos: display, botao, motor, led, uart, sync, RX:<...>, tela 0..6.");
     return;
   }
   if (!diagnostics) {
@@ -732,16 +834,20 @@ void testeSerial(const String &command) {
     return;
   }
   if (command == "diag off") {
-    diagnostics = diagnosticScreen = false;
+    diagnostics = diagnosticScreen = displayTest = false;
     outputs::set(outputs::Mode::Off);
   } else if (command == "diag display") {
-    tela::showError("Teste do display", "Confira texto e contraste", " Diagnóstico");
-    Serial.printf("[Diag] BUSY observado: %s\n", tela::present() ? "sim" : "não");
+    displayTest = true;
+    tela::showError("Teste do display", "Confira texto e contraste", "Diagnóstico");
+    Serial.println("[Diag] atualização enfileirada. Confira tempo/BUSY no log da tela.");
   } else if (command == "diag botao") {
     Serial.printf("[Diag] botão: %s\n", digitalRead(kPinBotaoCentral) == LOW ? "pressionado" : "solto");
-  } else if (command == "diag motor") outputs::set(outputs::Mode::MotorTest, 1000);
+  } else if (command == "diag motor") {
+    if (kMotorEnabled) outputs::set(outputs::Mode::MotorTest, 1000);
+    else Serial.println("[Diag] motor desabilitado no perfil físico.");
+  }
   else if (command == "diag led") outputs::set(outputs::Mode::LedTest, 1000);
-  else if (command == "diag uart") modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  else if (command == "diag uart") modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink, false);
   else if (command == "diag sync") {
     testSession = {};
     testSession.challenge(1, millis());
@@ -749,41 +855,51 @@ void testeSerial(const String &command) {
                   static_cast<unsigned long>(time(nullptr)));
   } else if (command.startsWith("RX:")) {
     pager::Snapshot snapshot;
-    if (lerSnapshot(command.c_str(), snapshot) && testSession.accept(snapshot, millis())) {
+    pager::RxFrame frame;
+    if (pager::parseRxLine(command.c_str(), frame) &&
+        pager::decodeSnapshot(frame, establishmentId, snapshot) == pager::DecodeResult::Ok &&
+        testSession.accept(snapshot, millis())) {
+      displayTest = false;
       testScreen = testSession.screen(millis());
       diagnosticScreen = true;
       Serial.println("[Diag] snapshot aceito; saídas operacionais desativadas.");
     } else Serial.println("[Diag] snapshot rejeitado.");
   } else if (command.startsWith("diag tela ") && command.length() == 11 &&
-             command[10] >= '0' && command[10] <= '5') {
+             command[10] >= '0' && command[10] <= '6') {
     testSession = {};
+    displayTest = false;
     testScreen = pager::Screen(command[10] - '0');
     diagnosticScreen = true;
   } else Serial.println("[Diag] comando desconhecido.");
 }
 
 void lerSerial() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c != '\n' && c != '\r') {
-      if (serialLine.length() < 160) serialLine += c;
-      continue;
-    }
-    String command = serialLine;
-    serialLine = "";
+  for (unsigned bytes = 0; bytes < 192 && Serial.available(); ++bytes) {
+    auto line = serialLine.feed(char(Serial.read()));
+    if (line != LineResult::Ready) continue;
+    String command = serialLine.data();
     command.trim();
     if (command.isEmpty()) continue;
     if (command == "status") imprimirEstado();
+    else if (command == "mem") imprimirRecursos();
+    else if (command == "mem on" || command == "mem off") {
+      memoryTrace = command == "mem on";
+      lastMemorySample = millis();
+      if (memoryTrace) imprimirRecursos();
+    }
+    else if (command == "provision ap" && apActive && digitalRead(kPinBotaoCentral) == LOW) {
+      Serial.printf("Provisionamento físico do SoftAP %s: %s\n", apSsid.c_str(), apPassword.c_str());
+    }
     else if (command == "wifi") voltarParaConfiguracao("serial");
     else if (command == "lora") {
-      if (configSaved) entrarLora();
-      else Serial.println("Configuração pendente: salve nome e estabelecimento antes.");
+      if (configSaved && radioEnabled) entrarLora();
+      else Serial.println("Salve a configuração e habilite o rádio no formulário.");
     } else if (command == "limpar" && mode != DeviceMode::LORA_OPERATION) {
       queueSession = {};
       if (nvsAvailable && preferences.isKey("queue")) preferences.remove("queue");
       Serial.println("Cache antigo da fila removido.");
     } else if (command.startsWith("diag ") || command.startsWith("RX:")) testeSerial(command);
-    else Serial.println("Comandos: status | wifi | lora | diag on");
+    else Serial.println("Comandos: status | mem | wifi | lora | diag on");
   }
 }
 
@@ -828,6 +944,7 @@ void processarWifi(unsigned long now) {
 }
 
 void processarLora(unsigned long now) {
+  queueSession.tick(now);
   if (modem.phase() == LoraModem::Phase::NoModem) {
     entrarErro("Modem LoRa ausente", "Sem resposta em GPIO47/48 (9600 baud)",
                DeviceMode::LORA_OPERATION);
@@ -846,6 +963,7 @@ void processarLora(unsigned long now) {
   errorRetryMs = 60000;
   if (!helloSent) {
     enviarPresenca(joinedBefore ? 2 : 0);
+    if (helloSent && joinedBefore) ++reconnects;
     if (helloSent) joinedBefore = true;
   } else if (!queueSession.synchronized() && syncAttempts < 3 &&
              now - lastHelloAt >= (syncAttempts == 1 ? 60000UL : 120000UL)) {
@@ -866,7 +984,7 @@ void processarErro(unsigned long now) {
   if (errorReturnMode == DeviceMode::LORA_OPERATION) {
     mode = DeviceMode::LORA_OPERATION;
     helloSent = false;
-    modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+    modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink, radioEnabled);
   } else {
     entrarWifi();
   }
@@ -888,8 +1006,7 @@ bool falhaRepetida() {
 }
 
 void setup() {
-  pinMode(kPinMotor, OUTPUT);
-  digitalWrite(kPinMotor, LOW);
+  outputs::prepareMotor();
   Serial.begin(115200);
   unsigned long started = millis();
   while (!Serial && millis() - started < 2000) delay(10);
@@ -911,6 +1028,7 @@ void setup() {
   server.on("/", HTTP_GET, mostrarPagina);
   server.on("/config", HTTP_POST, receberConfiguracoes);
   server.on("/status", HTTP_GET, mostrarStatus);
+  server.on("/resources", HTTP_GET, mostrarRecursos);
   server.on("/restart", HTTP_POST, reiniciarDispositivo);
   server.on("/wifi", HTTP_POST, receberWifi);
   server.on("/mode/lora", HTTP_POST, ativarLora);
@@ -926,11 +1044,12 @@ void setup() {
   if (modoLoraSalvo && !configSaved) {
     Serial.println("Modo LoRa salvo, mas a configuracao esta incompleta.");
   }
-  if (modoLoraSalvo && configSaved && !forcarConfig) {
+  if (modoLoraSalvo && configSaved && radioEnabled && !forcarConfig) {
     entrarLora();
   } else {
     entrarWifi();
   }
+  imprimirRecursos();
 }
 
 void loop() {
@@ -971,13 +1090,17 @@ void loop() {
     crashCount = 0;
     crashCountCleared = true;
   }
+  if (memoryTrace && now - lastMemorySample >= 60000) {
+    lastMemorySample = now;
+    imprimirRecursos();
+  }
   if (diagnostics && now - diagnosticAt >= 120000) {
-    diagnostics = diagnosticScreen = false;
+    diagnostics = diagnosticScreen = displayTest = false;
     outputs::set(outputs::Mode::Off);
   }
-  // Monta o conteudo 4x por segundo; a tela so redesenha se ele mudar.
+  // Mailbox de 1 posição. O painel nunca executa no loop de rádio e HTTP.
   static unsigned long lastScreenAt = 0;
-  if (now - lastScreenAt >= 250) {
+  if (now - lastScreenAt >= 1000) {
     lastScreenAt = now;
     atualizarTela();
   }

@@ -1,11 +1,19 @@
 """Leitura coerente da fila para o gateway LoRaWAN."""
 import lora_protocol
+import pager_settings
 
 
 SNAPSHOT_SQL = """
     WITH requested AS (
         SELECT * FROM unnest(%s::text[], %s::bigint[], %s::bigint[])
             AS binding(device_id, establishment_id, nonce)
+    ),
+    modem_entries AS (
+        SELECT r.device_id, e.id, e.establishment_id, e.status, e.served_at, e.joined_at,
+               ROW_NUMBER() OVER (PARTITION BY r.device_id ORDER BY e.joined_at DESC, e.id DESC) AS newest,
+               COUNT(*) FILTER (WHERE e.status = 'waiting') OVER (PARTITION BY r.device_id) AS active_bindings
+        FROM public.iot_pager_queue_entry AS e
+        JOIN requested AS r ON LOWER(BTRIM(e.lora_modem_id)) = r.device_id
     ),
     active_establishments AS (
         SELECT DISTINCT establishment_id FROM requested
@@ -35,15 +43,15 @@ SNAPSHOT_SQL = """
                )) AS interval_seconds
         FROM public.iot_pager_queue_entry
         JOIN active_establishments USING (establishment_id)
-        WHERE status = 'served' AND served_at >= statement_timestamp() - INTERVAL '30 days'
+        WHERE status = 'served' AND served_at >= statement_timestamp() - make_interval(days => %s)
           AND served_at >= joined_at AND served_at <= statement_timestamp()
     ),
     service_rate AS (
         SELECT establishment_id, AVG(interval_seconds) AS seconds_per_group
         FROM recent_services
-        WHERE interval_seconds BETWEEN 1 AND 1800
+        WHERE interval_seconds BETWEEN 1 AND %s
         GROUP BY establishment_id
-        HAVING COUNT(*) >= 3
+        HAVING COUNT(*) >= %s
     )
     SELECT requested.device_id, requested.establishment_id, requested.nonce,
            latest.id, latest.status::text,
@@ -52,15 +60,14 @@ SNAPSHOT_SQL = """
                 THEN FLOOR(EXTRACT(EPOCH FROM latest.served_at))::bigint END,
            COALESCE(ranked.position, 0), COALESCE(totals.groups, 0),
            COALESCE(totals.people, 0), service_rate.seconds_per_group,
-           FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::bigint
+           FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::bigint,
+           (global_latest.active_bindings > 1
+              OR (global_latest.active_bindings = 1 AND global_latest.status <> 'waiting'))
     FROM requested
-    LEFT JOIN LATERAL (
-        SELECT id, establishment_id, status, served_at, joined_at
-        FROM public.iot_pager_queue_entry
-        WHERE LOWER(BTRIM(lora_modem_id)) = requested.device_id
-        ORDER BY joined_at DESC, id DESC
-        LIMIT 1
-    ) AS latest ON latest.establishment_id = requested.establishment_id
+    LEFT JOIN modem_entries AS global_latest ON global_latest.device_id = requested.device_id
+        AND global_latest.newest = 1
+    LEFT JOIN modem_entries AS latest ON latest.id = global_latest.id
+        AND latest.establishment_id = requested.establishment_id
     LEFT JOIN ranked ON ranked.id = latest.id
     LEFT JOIN totals ON totals.establishment_id = requested.establishment_id
     LEFT JOIN service_rate ON service_rate.establishment_id = requested.establishment_id
@@ -83,13 +90,21 @@ def binding(device_id, establishment_id, nonce):
     return device, int(establishment_id), nonce
 
 
-def downlink(row):
-    (device, establishment, nonce, entry_id, status, served_epoch,
-     position, groups, people, seconds_per_group, server_epoch) = row
+def downlink(row, *, timeout=None, mode=None):
+    (device, establishment, nonce, entry_id, status, served_epoch, position,
+     groups, people, seconds_per_group, server_epoch, *flags) = row
+    timeout = pager_settings.call_timeout() if timeout is None else timeout
+    mode = pager_settings.downlink_mode() if mode is None else mode
     served_age = 0
     wait_minutes = None
-    if status == "served":
-        if served_epoch is None or server_epoch - served_epoch >= lora_protocol.CALL_SECONDS:
+    issue = None
+    if flags and flags[0]:
+        status, entry_id, position = "unavailable", 0, 0
+        issue = "conflicting_assignment"
+    elif status == "served":
+        if served_epoch is None:
+            status, issue = "available", "invalid_served_at"
+        elif server_epoch - served_epoch >= timeout:
             status = "available"
         else:
             served_age = server_epoch - served_epoch
@@ -101,35 +116,42 @@ def downlink(row):
     status = status or "available"
     payload = lora_protocol.encode_snapshot(
         establishment, entry_id or 0, status, position, groups, wait_minutes,
-        server_epoch, served_age, nonce,
+        server_epoch, served_age, nonce, call_timeout=timeout,
     )
-    message = lora_protocol.ttn_downlink(device, payload, replace=True)
+    message = lora_protocol.ttn_downlink(device, payload, replace=mode == "replace")
     return {
         "lora_modem_id": device,
         "establishment_id": str(establishment),
         "entry_id": str(entry_id or 0),
         "status": status,
+        "issue": issue,
         "position": position,
         "groups": groups,
         "people": people,
         "wait_minutes": wait_minutes,
         "served_epoch": served_epoch if status == "served" else None,
+        "expires_epoch": served_epoch + timeout if status == "served" else None,
         "server_epoch": server_epoch,
         "nonce": nonce,
+        "publish_mode": mode,
         "payload_hex": payload.hex().upper(),
         **message,
     }
 
 
 def snapshot(connection, bindings):
-    rows = connection.execute(SNAPSHOT_SQL, tuple(map(list, zip(*bindings)))).fetchall()
+    timeout = pager_settings.call_timeout()
+    mode = pager_settings.downlink_mode()
+    days, samples, interval = pager_settings.estimate_parameters()
+    params = (*map(list, zip(*bindings)), days, interval, samples)
+    rows = connection.execute(SNAPSHOT_SQL, params).fetchall()
     messages = []
     errors = []
     missing = {device for device, _, _ in bindings}
     for row in rows:
         missing.discard(row[0])
         try:
-            messages.append(downlink(row))
+            messages.append(downlink(row, timeout=timeout, mode=mode))
         except ValueError as exc:
             errors.append({"lora_modem_id": row[0], "error": str(exc)})
     errors.extend({"lora_modem_id": device, "error": "Estabelecimento não encontrado."}

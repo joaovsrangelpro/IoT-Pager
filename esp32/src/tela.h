@@ -31,11 +31,15 @@ struct TelaLora {
   String clock;
   String servedAt;
   uint8_t remainingMinutes;
+  uint16_t callTimeout;
 };
 
 namespace tela {
 
 void begin();
+uint32_t stackFree();
+uint32_t updates();
+uint32_t failures();
 bool present();  // false se o BUSY nunca ficou ativo (tela ausente)
 void showWifi(const TelaWifi &info);
 void showLora(const TelaLora &info);

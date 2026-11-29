@@ -1,5 +1,11 @@
 # Relatório de integração ENG4051 A3
 
+Este relatório descreve a integração de referência `8dc6d32`. A etapa seguinte
+parametrizou a chamada, alterou o modo de publicação do gateway e adicionou
+proteções físicas e de memória. Para o estado atual, consulte
+[RELIABILITY_REPORT.md](RELIABILITY_REPORT.md) e
+[INTEGRATION_READINESS.md](INTEGRATION_READINESS.md).
+
 ## Auditoria inicial
 
 A `main` local e `origin/main` apontavam para `f767219`, sem commits posteriores ou alterações rastreadas. A pasta `.vscode/` e os dois ZIPs eram locais. A integração foi feita na branch `integration/pager-final`, com o histórico anterior preservado.

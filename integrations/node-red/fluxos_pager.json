@@ -4,7 +4,7 @@
     "type": "tab",
     "label": "IoT Pager — TTN e Flask",
     "disabled": false,
-    "info": "Configure o broker e as variáveis de DEPLOYMENT.md. A fila de downlink deve ser exclusiva do pager."
+    "info": "Começa em dry-run sem conectar ao MQTT. Configure os dois serviços conforme DEPLOYMENT.md."
   },
   {
     "id": "pager-up",
@@ -34,7 +34,7 @@
     "name": "Valida origem e prepara presença",
     "x": 455,
     "y": 100,
-    "func": "const app = env.get(\"TTN_APP_ID\");\nconst body = msg.payload;\nconst ids = body?.end_device_ids;\nconst device = ids?.device_id;\nconst up = body?.uplink_message;\nconst stamp = Date.parse(body?.received_at || up?.received_at);\nconst lag = Date.now() - stamp;\nif (!app || (body?.simulated === true && env.get(\"PAGER_DRY_RUN\") !== \"1\") || typeof device !== \"string\" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(device) ||\n    device.length < 3 || device.length > 36 || msg.topic !== `v3/${app}/devices/${device}/up` ||\n    ids.application_ids?.application_id !== app.split(\"@\")[0] ||\n    !Number.isFinite(lag) || lag < -5000 || lag > 60000 || up?.f_port !== 10 ||\n    typeof up.frm_payload !== \"string\" || !/^[A-Za-z0-9+/]{19}=$/.test(up.frm_payload)) {\n    return null;\n}\nconst token = env.get(\"PAGER_GATEWAY_TOKEN\");\nconst base = env.get(\"PAGER_BACKEND_URL\");\nif (!token || !base) { node.warn(\"Configure URL e token do gateway.\"); return null; }\nmsg.pagerOrigin = { device, stamp };\nmsg.url = base.replace(/\\/$/, \"\") + \"/lora/presence\";\nmsg.headers = { \"Authorization\": \"Bearer \" + token, \"Content-Type\": \"application/json\" };\nmsg.requestTimeout = 6000;\nmsg.payload = JSON.stringify({ device_id: device, f_port: up.f_port, frm_payload: up.frm_payload });\nreturn msg;",
+    "func": "const policy = flow.get(\"pagerPolicy\");\nif (!policy || policy.mode === \"disabled\") return null;\nconst app = env.get(\"TTN_APP_ID\");\nconst body = msg.payload;\nconst ids = body?.end_device_ids;\nconst device = ids?.device_id;\nconst up = body?.uplink_message;\nconst stamp = Date.parse(body?.received_at || up?.received_at);\nconst lag = Date.now() - stamp;\nif (!app || (body?.simulated === true && policy.mode !== \"dry-run\") || typeof device !== \"string\" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(device) ||\n    device.length < 3 || device.length > 36 || msg.topic !== `v3/${app}/devices/${device}/up` ||\n    ids.application_ids?.application_id !== app.split(\"@\")[0] ||\n    !Number.isFinite(lag) || lag < -5000 || lag > 60000 || up?.f_port !== 10 ||\n    typeof up.frm_payload !== \"string\" || !/^[A-Za-z0-9+/]{19}=$/.test(up.frm_payload)) {\n    return null;\n}\nconst token = env.get(\"PAGER_GATEWAY_TOKEN\");\nconst base = env.get(\"PAGER_BACKEND_URL\");\nif (!token || !base) { node.warn(\"Configure URL e token do gateway.\"); return null; }\nmsg.pagerOrigin = { device, stamp };\nmsg.url = base.replace(/\\/$/, \"\") + \"/lora/presence\";\nmsg.headers = { \"Authorization\": \"Bearer \" + token, \"Content-Type\": \"application/json\" };\nmsg.requestTimeout = 6000;\nmsg.payload = JSON.stringify({ device_id: device, f_port: up.f_port, frm_payload: up.frm_payload });\nreturn msg;",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -78,7 +78,7 @@
     "name": "Registra dispositivo e sessão",
     "x": 1020,
     "y": 100,
-    "func": "const p = msg.payload;\nconst origin = msg.pagerOrigin;\nif (msg.statusCode !== 200 || !origin || p?.device_id !== origin.device ||\n    typeof p.establishment_id !== \"string\" || !/^[1-9][0-9]{0,18}$/.test(p.establishment_id) ||\n    !Number.isInteger(p.nonce) || p.nonce < 1 || p.nonce > 0xffffffff) {\n    node.status({fill:\"yellow\",shape:\"ring\",text:`presença HTTP ${msg.statusCode || \"indisponível\"}`});\n    return null;\n}\nconst registry = flow.get(\"pagers\") || {};\nconst now = Date.now();\nconst ttl = Number(env.get(\"PAGER_BINDING_TTL_MINUTES\") || 60) * 60000;\nfor (const id of Object.keys(registry)) {\n    if (now - registry[id].stamp > ttl) delete registry[id];\n}\nconst old = Object.hasOwn(registry, p.device_id) ? registry[p.device_id] : null;\nif (old && origin.stamp <= old.stamp) return null;\nif (!old && Object.keys(registry).length >= 64) {\n    node.warn(\"Limite de 64 pagers registrados neste gateway.\");\n    return null;\n}\nObject.defineProperty(registry, p.device_id, {\n    value:{establishment_id:p.establishment_id, nonce:p.nonce, stamp:origin.stamp,\n           last: old && old.last, sentAt: old && old.sentAt},\n    writable:true, enumerable:true, configurable:true,\n});\nflow.set(\"pagers\", registry);\nnode.status({fill:\"green\",shape:\"dot\",text:`${Object.keys(registry).length} pager(s)`});\nreturn {};",
+    "func": "const p = msg.payload;\nconst origin = msg.pagerOrigin;\nif (msg.statusCode !== 200 || !origin || p?.device_id !== origin.device ||\n    typeof p.establishment_id !== \"string\" || !/^[1-9][0-9]{0,18}$/.test(p.establishment_id) ||\n    !Number.isInteger(p.nonce) || p.nonce < 1 || p.nonce > 0xffffffff) {\n    node.status({fill:\"yellow\",shape:\"ring\",text:`presença HTTP ${msg.statusCode || \"indisponível\"}`});\n    return null;\n}\nconst registry = flow.get(\"pagers\") || {};\nconst now = Date.now();\nconst policy = flow.get(\"pagerPolicy\");\nif (!policy || policy.mode === \"disabled\") return null;\nconst ttl = policy.ttl * 60000;\nfor (const id of Object.keys(registry)) {\n    if (now - registry[id].stamp > ttl && !registry[id].pendingPush) delete registry[id];\n}\nconst old = Object.hasOwn(registry, p.device_id) ? registry[p.device_id] : null;\nif (old && origin.stamp <= old.stamp) return null;\nif (!old && Object.keys(registry).length >= 64) {\n    node.warn(\"Limite de 64 pagers registrados neste gateway.\");\n    return null;\n}\nObject.defineProperty(registry, p.device_id, {\n    value:{establishment_id:p.establishment_id, nonce:p.nonce, stamp:origin.stamp,\n           last: old && old.last, sentAt: old && old.sentAt,\n           sentPayload: old && old.sentPayload, pendingPush: old && old.pendingPush},\n    writable:true, enumerable:true, configurable:true,\n});\nflow.set(\"pagers\", registry);\nnode.status({fill:\"green\",shape:\"dot\",text:`${Object.keys(registry).length} pager(s)`});\nreturn {};",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -123,7 +123,7 @@
     "name": "Pagers ativos · uma leitura da fila",
     "x": 455,
     "y": 225,
-    "func": "const now = Date.now();\nif (now < (flow.get(\"pagerPollUntil\") || 0)) return null;\nconst registry = flow.get(\"pagers\") || {};\nconst devices = [];\nconst ttl = Number(env.get(\"PAGER_BINDING_TTL_MINUTES\") || 60) * 60000;\nfor (const [device_id, p] of Object.entries(registry)) {\n    if (now - p.stamp <= ttl) devices.push({device_id, establishment_id:p.establishment_id, nonce:p.nonce});\n    else delete registry[device_id];\n}\nflow.set(\"pagers\", registry);\nif (!devices.length) return null;\nconst token = env.get(\"PAGER_GATEWAY_TOKEN\");\nconst base = env.get(\"PAGER_BACKEND_URL\");\nif (!token || !base) { node.warn(\"Configure URL e token do gateway.\"); return null; }\nflow.set(\"pagerPollUntil\", now + 8000);\nmsg.pagerPollId = now + 8000;\nmsg.requestTimeout = 6000;\nmsg.url = base.replace(/\\/$/, \"\") + \"/lora/snapshot\";\nmsg.headers = { \"Authorization\": \"Bearer \" + token, \"Content-Type\": \"application/json\" };\nmsg.payload = JSON.stringify(devices);\nreturn msg;",
+    "func": "const now = Date.now();\nif (now < (flow.get(\"pagerPollUntil\") || 0)) return null;\nconst registry = flow.get(\"pagers\") || {};\nconst devices = [];\nconst policy = flow.get(\"pagerPolicy\");\nif (!policy || policy.mode === \"disabled\") return null;\nconst ttl = policy.ttl * 60000;\nfor (const [device_id, p] of Object.entries(registry)) {\n    if (now - p.stamp <= ttl) devices.push({device_id, establishment_id:p.establishment_id, nonce:p.nonce});\n    else if (!p.pendingPush) delete registry[device_id];\n}\nflow.set(\"pagers\", registry);\nif (!devices.length) return null;\nconst token = env.get(\"PAGER_GATEWAY_TOKEN\");\nconst base = env.get(\"PAGER_BACKEND_URL\");\nif (!token || !base) { node.warn(\"Configure URL e token do gateway.\"); return null; }\nflow.set(\"pagerPollUntil\", now + 8000);\nmsg.pagerPollId = now + 8000;\nmsg.requestTimeout = 6000;\nmsg.url = base.replace(/\\/$/, \"\") + \"/lora/snapshot\";\nmsg.headers = { \"Authorization\": \"Bearer \" + token, \"Content-Type\": \"application/json\" };\nmsg.payload = JSON.stringify(devices);\nreturn msg;",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -167,7 +167,7 @@
     "name": "Filtra alterações e envia ao TTN",
     "x": 1020,
     "y": 225,
-    "func": "if (msg.pagerPollId !== flow.get(\"pagerPollUntil\")) return null;\nflow.set(\"pagerPollUntil\", 0);\nconst result = msg.payload;\nif (msg.statusCode !== 200 || !Array.isArray(result?.downlinks)) {\n    node.status({fill:\"yellow\",shape:\"ring\",text:`snapshot HTTP ${msg.statusCode || \"indisponível\"}`});\n    return null;\n}\nconst dryRun = env.get(\"PAGER_DRY_RUN\") === \"1\";\nif (!dryRun && flow.get(\"pagerBrokerConnected\") !== true) return null;\nconst app = env.get(\"TTN_APP_ID\");\nconst registry = flow.get(\"pagers\") || {};\nconst now = Date.now();\nconst messages = [];\nconst debug = [];\nfor (const row of result.downlinks) {\n    const device = row?.lora_modem_id;\n    if (!Object.hasOwn(registry, device)) continue;\n    const p = registry[device];\n    const link = row.body?.downlinks?.[0];\n    const topic = `v3/${app}/devices/${device}/down/replace`;\n    const age = now - row.server_epoch * 1000;\n    if (row.establishment_id !== p.establishment_id || row.nonce !== p.nonce ||\n        ![\"available\", \"waiting\", \"served\", \"cancelled\"].includes(row.status) ||\n        !Number.isFinite(age) || age > 12000 || age < -5000 ||\n        row.topic !== topic || row.body?.downlinks?.length !== 1 || link?.f_port !== 10 ||\n        typeof link.frm_payload !== \"string\" || !/^[A-Za-z0-9+/]{44}$/.test(link.frm_payload)) continue;\n    const key = JSON.stringify([p.nonce, row.establishment_id, row.entry_id,\n        row.status, row.position, row.status === \"waiting\" ? row.groups : null,\n        row.wait_minutes, row.served_epoch]);\n    if ((key === p.last && !p.retry) || now - (p.sentAt || 0) < 10000) continue;\n    p.retried = key === p.last;\n    p.last = key;\n    p.retry = false;\n    p.sentPayload = link.frm_payload;\n    p.sentAt = now;\n    if (!dryRun) messages.push({topic, payload:JSON.stringify(row.body), qos:0, retain:false});\n    debug.push({payload:{device_id:device, estado:row.status, posicao:row.position, simulado:dryRun}});\n}\nflow.set(\"pagers\", registry);\nif (result.errors?.length) node.status({fill:\"yellow\",shape:\"ring\",text:`${result.errors.length} pager(s) com erro`});\nelse node.status({fill:\"green\",shape:\"dot\",text:`${debug.length} atualização(ões)`});\nreturn [messages, debug];",
+    "func": "if (msg.pagerPollId !== flow.get(\"pagerPollUntil\")) return null;\nflow.set(\"pagerPollUntil\", 0);\nconst result = msg.payload;\nif (msg.statusCode !== 200 || !Array.isArray(result?.downlinks)) {\n    node.status({fill:\"yellow\",shape:\"ring\",text:`snapshot HTTP ${msg.statusCode || \"indisponível\"}`});\n    return null;\n}\nconst policy = flow.get(\"pagerPolicy\");\nif (!policy || policy.mode === \"disabled\") return null;\nconst dryRun = policy.mode === \"dry-run\";\nconst action = policy.mode === \"replace\" ? \"replace\" : \"push\";\nconst minimumMs = policy.mode === \"push\" ? policy.interval * 1000 : 10000;\nif (!dryRun && flow.get(\"pagerBrokerConnected\") !== true) return null;\nconst app = env.get(\"TTN_APP_ID\");\nconst registry = flow.get(\"pagers\") || {};\nconst now = Date.now();\nconst messages = [];\nconst debug = [];\nfor (const row of result.downlinks) {\n    const device = row?.lora_modem_id;\n    if (!Object.hasOwn(registry, device)) continue;\n    const p = registry[device];\n    const link = row.body?.downlinks?.[0];\n    const topic = `v3/${app}/devices/${device}/down/${action}`;\n    const age = now - row.server_epoch * 1000;\n    if (row.publish_mode !== policy.mode || row.establishment_id !== p.establishment_id || row.nonce !== p.nonce ||\n        ![\"available\", \"waiting\", \"served\", \"cancelled\", \"unavailable\"].includes(row.status) ||\n        !Number.isFinite(age) || age > 12000 || age < -5000 ||\n        row.topic !== topic || row.body?.downlinks?.length !== 1 || link?.f_port !== 10 ||\n        typeof link.frm_payload !== \"string\" || !/^[A-Za-z0-9+/]{44}$/.test(link.frm_payload)) continue;\n    const key = JSON.stringify([p.nonce, row.establishment_id, row.entry_id,\n        row.status, row.position, row.status === \"waiting\" ? row.groups : null,\n        row.wait_minutes, row.served_epoch, row.expires_epoch, row.issue]);\n    // Push guarda somente um item pendente até evento terminal do TTN.\n    if ((policy.mode === \"push\" && p.pendingPush) ||\n        (key === p.last && !p.retry) || now - (p.sentAt || 0) < minimumMs) continue;\n    p.retried = key === p.last;\n    p.last = key;\n    p.retry = false;\n    p.sentPayload = link.frm_payload;\n    p.sentAt = now;\n    if (!dryRun) {\n        if (policy.mode === \"push\") p.pendingPush = true;\n        messages.push({topic, payload:JSON.stringify(row.body), qos:0, retain:false});\n    }\n    const trace = {epoch:row.server_epoch, device_id:device, entry_id:row.entry_id, estado:row.status,\n                   posicao:row.position, motivo:row.issue, bytes:33, f_port:10, simulado:dryRun};\n    if (dryRun) trace.candidate = {topic, payload:JSON.stringify(row.body)};\n    if (row.issue) node.warn(`Pager ${device}: ${row.issue}`);\n    debug.push({payload:trace});\n}\nflow.set(\"pagers\", registry);\nif (result.errors?.length) node.status({fill:\"yellow\",shape:\"ring\",text:`${result.errors.length} pager(s) com erro`});\nelse if (debug.some(item => item.payload.motivo)) {\n    node.status({fill:\"yellow\",shape:\"ring\",text:\"Associação ou horário requer revisão\"});\n} else node.status({fill:\"green\",shape:\"dot\",text:`${debug.length} atualização(ões)`});\nreturn [messages, debug];",
     "outputs": 2,
     "timeout": 0,
     "noerr": 0,
@@ -187,7 +187,7 @@
     "id": "pager-down",
     "type": "mqtt out",
     "z": "pager-a3-gateway",
-    "name": "TTN · down/replace",
+    "name": "TTN · publica no modo autorizado",
     "x": 1320,
     "y": 205,
     "topic": "",
@@ -287,10 +287,10 @@
     "id": "pager-failed",
     "type": "mqtt in",
     "z": "pager-a3-gateway",
-    "name": "TTN · falhas de downlink",
+    "name": "TTN · eventos de downlink",
     "x": 180,
     "y": 460,
-    "topic": "${PAGER_TTN_FAILED_TOPIC}",
+    "topic": "${PAGER_TTN_EVENT_TOPIC}",
     "qos": "0",
     "datatype": "json",
     "broker": "pager-a3-ttn",
@@ -308,10 +308,10 @@
     "id": "pager-failed-validate",
     "type": "function",
     "z": "pager-a3-gateway",
-    "name": "Agenda uma nova tentativa",
+    "name": "Confere evento TTN e libera envio pendente",
     "x": 480,
     "y": 460,
-    "func": "const body = msg.payload;\nconst device = body?.end_device_ids?.device_id;\nconst app = env.get(\"TTN_APP_ID\");\nconst registry = flow.get(\"pagers\") || {};\nif (!Object.hasOwn(registry, device) || msg.topic !== `v3/${app}/devices/${device}/down/failed`) return null;\nconst p = registry[device];\nconst failed = body.downlink_failed?.downlink;\nif (!failed || !p.sentPayload || failed.f_port !== 10 || failed.frm_payload !== p.sentPayload) return null;\nif (!p.retried) {\n    p.retry = true;\n    flow.set(\"pagers\", registry);\n}\nnode.status({fill:\"yellow\",shape:\"ring\",text:\"TTN reportou falha de downlink\"});\nreturn null;",
+    "func": "const body = msg.payload;\nconst device = body?.end_device_ids?.device_id;\nconst app = env.get(\"TTN_APP_ID\");\nconst registry = flow.get(\"pagers\") || {};\nif (typeof device !== \"string\" || !Object.hasOwn(registry, device)) return null;\nconst base = `v3/${app}/devices/${device}/down/`;\nconst failed = msg.topic === base + \"failed\";\nconst sent = msg.topic === base + \"sent\";\nif (!failed && !sent) return null;\nconst p = registry[device];\nconst event = failed ? body.downlink_failed?.downlink : body.downlink_sent;\nif (!event || !p.sentPayload || event.f_port !== 10 || event.frm_payload !== p.sentPayload) return null;\np.pendingPush = false;\nif (failed && !p.retried) p.retry = true;\nflow.set(\"pagers\", registry);\nnode.status(failed ? {fill:\"yellow\",shape:\"ring\",text:\"TTN: falha de downlink\"}\n                   : {fill:\"green\",shape:\"dot\",text:\"TTN: downlink enviado\"});\nreturn null;",
     "outputs": 1,
     "timeout": 0,
     "noerr": 0,
@@ -330,7 +330,7 @@
     "port": "8883",
     "tls": "pager-a3-tls",
     "clientid": "",
-    "autoConnect": true,
+    "autoConnect": false,
     "usetls": true,
     "protocolVersion": "4",
     "keepalive": "60",
@@ -360,5 +360,74 @@
     "servername": "",
     "verifyservercert": true,
     "alpnprotocol": ""
+  },
+  {
+    "id": "pager-config-tick",
+    "type": "inject",
+    "z": "pager-a3-gateway",
+    "name": "Verificar configuração do gateway",
+    "props": [
+      {
+        "p": "payload"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": true,
+    "onceDelay": 1,
+    "topic": "",
+    "payload": "",
+    "payloadType": "date",
+    "x": 200,
+    "y": 535,
+    "wires": [
+      [
+        "pager-config"
+      ]
+    ]
+  },
+  {
+    "id": "pager-config",
+    "type": "function",
+    "z": "pager-a3-gateway",
+    "name": "Habilita MQTT somente com perfil confirmado",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 550,
+    "y": 535,
+    "wires": [
+      [
+        "pager-down"
+      ]
+    ],
+    "func": "const mode = env.get(\"PAGER_DOWNLINK_MODE\") || \"dry-run\";\nflow.set(\"pagerPolicy\", null);\nconst problem = (text) => { node.status({fill:\"red\",shape:\"ring\",text}); return {action:\"disconnect\"}; };\nif (![\"disabled\",\"dry-run\",\"push\",\"replace\"].includes(mode)) return problem(\"Modo de downlink inválido\");\nconst ttl = Number(env.get(\"PAGER_BINDING_TTL_MINUTES\") || 60);\nconst interval = Number(env.get(\"PAGER_PUSH_MIN_INTERVAL_SECONDS\") || 60);\nif (!Number.isInteger(ttl) || ttl < 5 || ttl > 1440 ||\n    !Number.isInteger(interval) || interval < 10 || interval > 600) return problem(\"Intervalo/TTL inválido\");\nif (mode === \"disabled\") {\n    flow.set(\"pagerPolicy\", {mode, ttl});\n    node.status({fill:\"grey\",shape:\"ring\",text:\"desabilitado\"});\n    return {action:\"disconnect\"};\n}\nconst app = env.get(\"TTN_APP_ID\");\nconst base = env.get(\"PAGER_BACKEND_URL\");\nif (!app || !/^[a-z0-9][a-z0-9-]{1,35}(?:@[a-z0-9][a-z0-9-]{1,35})?$/.test(app) ||\n    !base || !/^https?:\\/\\/[^\\s/@?#]+(?::[0-9]+)?\\/?$/.test(base) ||\n    !env.get(\"PAGER_GATEWAY_TOKEN\")) return problem(\"Confira aplicação TTN, URL e segredo HTTP\");\nif (mode === \"dry-run\") {\n    flow.set(\"pagerPolicy\", {mode, ttl, interval});\n    node.status({fill:\"blue\",shape:\"dot\",text:\"dry-run local\"});\n    return {action:\"disconnect\"};\n}\nconst sized = (name, minimum) => /^[0-9]{1,3}$/.test(env.get(name) || \"\") &&\n    Number(env.get(name)) >= minimum && Number(env.get(name)) <= 255;\nif (![\"PAGER_TTN_REGION\",\"PAGER_TTN_UP_DR\",\"PAGER_TTN_RX2_DR\"].every(\n      name => /^[A-Za-z0-9_ -]{1,40}$/.test(env.get(name) || \"\")) ||\n    env.get(\"PAGER_TTN_CLASS\") !== \"C\" || !sized(\"PAGER_TTN_MAX_UP_BYTES\",14) ||\n    !sized(\"PAGER_TTN_MAX_DOWN_BYTES\",33)) return problem(\"Perfil de rádio incompleto\");\nif (mode === \"push\" && msg.topic !== \"confirm-push\") {\n    return problem(\"Confira a fila do TTN e acione o inject de autorização push\");\n}\nif (mode === \"replace\" && env.get(\"PAGER_TTN_QUEUE_EXCLUSIVE\") !== \"1\") return problem(\"Confirme a fila exclusiva\");\nif (env.get(\"PAGER_TTN_MQTT_READY\") !== \"1\" ||\n    !/^[A-Za-z0-9.-]+$/.test(env.get(\"PAGER_TTN_MQTT_HOST\") || \"\") ||\n    env.get(\"PAGER_TTN_UPLINK_TOPIC\") !== `v3/${app}/devices/+/up` ||\n    env.get(\"PAGER_TTN_EVENT_TOPIC\") !== `v3/${app}/devices/+/down/+`) return problem(\"Confira broker, credenciais e tópicos\");\nflow.set(\"pagerPolicy\", {mode, ttl, interval});\nnode.status({fill:\"green\",shape:\"dot\",text:mode});\nreturn {action:\"connect\"};"
+  },
+  {
+    "id": "pager-confirm-push",
+    "type": "inject",
+    "z": "pager-a3-gateway",
+    "name": "Autorizar push após verificar fila no TTN",
+    "props": [
+      {
+        "p": "topic",
+        "vt": "str"
+      }
+    ],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "confirm-push",
+    "x": 230,
+    "y": 595,
+    "wires": [
+      [
+        "pager-config"
+      ]
+    ]
   }
 ]

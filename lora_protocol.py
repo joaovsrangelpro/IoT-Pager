@@ -36,11 +36,12 @@ UPLINK_PORT = 10
 
 # Valores do ENUM public.iot_pager_queue_status, na ordem do firmware.
 STATUS_CODES = {"waiting": 0, "served": 1, "cancelled": 2}
-V2_STATUS_CODES = {**STATUS_CODES, "available": 3}
+V2_STATUS_CODES = {**STATUS_CODES, "available": 3, "unavailable": 4}
 V2_REASONS = {0x82: "boot", 0x83: "heartbeat", 0x84: "recovery"}
 BIGINT_MAX = 2**63 - 1
 MIN_EPOCH = 1700000000
-CALL_SECONDS = 300
+CALL_SECONDS = 120
+MAX_CALL_SECONDS = 511
 UNKNOWN_WAIT = 255
 
 # Regras de ID de dispositivo do The Things Stack: 3 a 36 caracteres,
@@ -110,14 +111,16 @@ def decode_hello(payload):
 
 
 def encode_snapshot(establishment_id, entry_id, status, position, groups,
-                    wait_minutes, server_epoch, served_age, nonce):
+                    wait_minutes, server_epoch, served_age, nonce, *, call_timeout=None):
+    timeout = CALL_SECONDS if call_timeout is None else call_timeout
     fields = (
         (establishment_id, 1, BIGINT_MAX),
         (entry_id, 0, BIGINT_MAX),
         (position, 0, 65535),
         (groups, 0, 65535),
         (server_epoch, MIN_EPOCH, _UINT32_MAX),
-        (served_age, 0, CALL_SECONDS - 1),
+        (served_age, 0, MAX_CALL_SECONDS - 1),
+        (timeout, 1, MAX_CALL_SECONDS),
         (nonce, 1, _UINT32_MAX),
     )
     if any(type(value) is not int or not low <= value <= high
@@ -125,7 +128,9 @@ def encode_snapshot(establishment_id, entry_id, status, position, groups,
         raise ValueError("Campos do snapshot fora do intervalo.")
     if (
         status not in V2_STATUS_CODES
-        or (status != "available" and entry_id == 0)
+        or (status not in {"available", "unavailable"} and entry_id == 0)
+        or (status == "unavailable" and entry_id != 0)
+        or (status == "served" and served_age >= timeout)
         or (status == "waiting" and not 1 <= position <= groups)
         or (status != "waiting" and (position or wait_minutes is not None))
         or (status != "served" and served_age)
@@ -133,10 +138,14 @@ def encode_snapshot(establishment_id, entry_id, status, position, groups,
             and (type(wait_minutes) is not int or not 0 <= wait_minutes < UNKNOWN_WAIT))
     ):
         raise ValueError("Estado da fila inconsistente.")
+    timing = UNKNOWN_WAIT if wait_minutes is None else wait_minutes
+    packed_age = 0
+    if status == "served":
+        timing = 0x80 | (timeout >> 7)
+        packed_age = ((timeout & 0x7F) << 9) | served_age
     payload = struct.pack(
         ">BQQHHBIHI", 0x20 | V2_STATUS_CODES[status], establishment_id,
-        entry_id, position, groups, UNKNOWN_WAIT if wait_minutes is None else wait_minutes,
-        server_epoch, served_age, nonce,
+        entry_id, position, groups, timing, server_epoch, packed_age, nonce,
     )
     return payload + bytes([crc8(payload)])
 

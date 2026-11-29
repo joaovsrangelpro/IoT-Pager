@@ -39,8 +39,9 @@ const uplink = () => ({
 const row = (overrides = {}) => ({
   lora_modem_id: device, establishment_id: "4294967299", entry_id: "9223372036854775807",
   status: "waiting", position: 2, groups: 7, wait_minutes: 9,
+  publish_mode: settings.PAGER_DOWNLINK_MODE || "dry-run",
   nonce: 123, server_epoch: Math.floor(now / 1000),
-  topic: `${topic}/down/replace`, body: { downlinks: [{ f_port: 10, frm_payload: fixture("WAIT_LARGE") }] },
+  topic: `${topic}/down/${settings.PAGER_DOWNLINK_MODE === "replace" ? "replace" : "push"}`, body: { downlinks: [{ f_port: 10, frm_payload: fixture("WAIT_LARGE") }] },
   ...overrides,
 });
 
@@ -54,6 +55,7 @@ function publish(downlink, statusCode = 200) {
 if (process.argv[2] === "--replay") {
   const timeline = JSON.parse(fs.readFileSync(0, "utf8"));
   settings.TTN_APP_ID = timeline.app;
+  assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
   now = timeline.steps[0].epoch * 1000;
   for (const presence of timeline.presences) {
     const deviceId = presence.device_id;
@@ -74,8 +76,9 @@ if (process.argv[2] === "--replay") {
   const downlinks = [];
   for (const step of timeline.steps) {
     now = step.epoch * 1000;
-    const [messages] = publish(step.snapshots);
-    downlinks.push(messages.map((row) => ({
+    const [messages, summary] = publish(step.snapshots);
+    assert.equal(messages.length, 0);
+    downlinks.push(summary.map((item) => item.payload.candidate).map((row) => ({
       device: row.topic.split("/")[3],
       hex: Buffer.from(JSON.parse(row.payload).downlinks[0].frm_payload, "base64").toString("hex"),
     })));
@@ -88,6 +91,18 @@ const nodeIds = new Set(nodes.map(({ id }) => id));
 for (const node of nodes) {
   for (const id of (node.wires || []).flat()) assert.ok(nodeIds.has(id), `broken wire: ${id}`);
 }
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
+Object.assign(settings, {
+  PAGER_DOWNLINK_MODE: "replace", PAGER_TTN_REGION: "lab", PAGER_TTN_UP_DR: "DR3",
+  PAGER_TTN_RX2_DR: "DR8", PAGER_TTN_CLASS: "C", PAGER_TTN_MAX_UP_BYTES: "14",
+  PAGER_TTN_MAX_DOWN_BYTES: "33", PAGER_TTN_MQTT_READY: "1",
+  PAGER_TTN_MQTT_HOST: "broker.example.test",
+  PAGER_TTN_UPLINK_TOPIC: `v3/${settings.TTN_APP_ID}/devices/+/up`,
+  PAGER_TTN_EVENT_TOPIC: `v3/${settings.TTN_APP_ID}/devices/+/down/+`,
+});
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" }); // exclusivity missing
+settings.PAGER_TTN_QUEUE_EXCLUSIVE = "1";
+assert.deepEqual(invoke("pager-config", {}), { action: "connect" });
 assert.equal(invoke("pager-up-validate", { ...uplink(), topic: "v3/other/devices/pager-test/up" }), null);
 const simulated = uplink();
 simulated.payload.simulated = true;
@@ -120,9 +135,27 @@ assert.equal(publish(row())[0].length, 0); // at most one retry for the same sta
 assert.equal(publish(row({ position: 1 }))[0].length, 1);
 assert.equal(publish(row({ position: 3 }))[0].length, 0); // per-device minimum interval
 now += 11000;
-settings.PAGER_DRY_RUN = "1";
+settings.PAGER_DOWNLINK_MODE = "dry-run";
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
 const dryRun = publish(row({ position: 3 }));
 assert.deepEqual(dryRun[0], []);
 assert.equal(dryRun[1][0].payload.simulado, true);
 assert.equal(publish(row(), 503), null);
+
+settings.PAGER_DOWNLINK_MODE = "push";
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
+assert.deepEqual(invoke("pager-config", { topic: "confirm-push" }), { action: "connect" });
+now += 61000;
+assert.equal(publish(row({ position: 4 }))[0].length, 1);
+now += 61000;
+assert.equal(publish(row({ position: 5 }))[0].length, 0); // one queued item until a verified TTN event
+invoke("pager-failed-validate", { topic: `${topic}/down/sent`,
+  payload: { end_device_ids: ids, downlink_sent: { f_port: 5, frm_payload: fixture("WAIT_LARGE") } } });
+assert.equal(publish(row({ position: 5 }))[0].length, 0);
+invoke("pager-failed-validate", { topic: `${topic}/down/sent`,
+  payload: { end_device_ids: ids, downlink_sent: row().body.downlinks[0] } });
+assert.equal(publish(row({ position: 5 }))[0].length, 1);
+settings.PAGER_DOWNLINK_MODE = "disabled";
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
+assert.equal(invoke("pager-poll", {}), null);
 console.log("Fluxo Node-RED: origem TTN, sessão, deduplicação, falhas, limite e dry-run verificados.");

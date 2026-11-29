@@ -8,6 +8,8 @@
 #include "pager_protocol.h"
 #include "pager_session.h"
 #include "pager_outputs.h"
+#include "pager_http.h"
+#include "line_buffer.h"
 
 using namespace pager;
 
@@ -70,9 +72,21 @@ static void checkSnapshots() {
   encodePresenceHex(4294967299ULL, 123, 0, hex);
   CHECK(strcmp(hex, kPRESENCE) == 0);
 
-  Snapshot free, call, cancelled;
+  Snapshot free, call, callLong, conflict, cancelled;
   CHECK(decodeSnapshot(snapshotFrame(kFREE), 3, free) == DecodeResult::Ok);
   CHECK(decodeSnapshot(snapshotFrame(kCALL), 3, call) == DecodeResult::Ok);
+  CHECK(call.servedAge == 20 && call.callTimeout == 120);
+  CHECK(decodeSnapshot(snapshotFrame(kCALL_LONG), 3, callLong) == DecodeResult::Ok);
+  CHECK(callLong.callTimeout == 300 && callLong.servedAge == 20);
+  CHECK(decodeSnapshot(snapshotFrame(kCONFLICT), 3, conflict) == DecodeResult::Ok);
+  Session longer;
+  longer.challenge(123, 0);
+  CHECK(longer.accept(callLong, 1000));
+  CHECK(longer.alertRemaining(1000) > 270000);
+  CHECK(longer.accept(conflict, 2000));
+  CHECK(longer.screen(2000) == Screen::Unavailable && !longer.alertRemaining(2000));
+  RxFrame legacy = snapshotFrame("210000000000000003000000000000002A00000008FF68E7780200140000007B87");
+  CHECK(decodeSnapshot(legacy, 3, update) == DecodeResult::BadFields);
   CHECK(decodeSnapshot(snapshotFrame(kCANCEL), 3, cancelled) == DecodeResult::Ok);
   Session session;
   uint32_t start = UINT32_MAX - 1500;
@@ -90,7 +104,7 @@ static void checkSnapshots() {
   CHECK(session.screen(start + 3000) == Screen::Called);
   CHECK(!session.accept(free, start + 4000));
   uint32_t remaining = session.alertRemaining(start + 3000);
-  CHECK(remaining > 0 && remaining < 280000);
+  CHECK(remaining > 0 && remaining < 100000);
   Snapshot repeated = call;
   repeated.serverEpoch += 10;
   repeated.servedAge = 0;  // must never renew the window for this entry
@@ -130,6 +144,55 @@ static void checkSnapshots() {
   CHECK(outputs::levels(Mode::Called, 1000).motor && outputs::levels(Mode::Called, 1000).red);
 }
 
+static void checkIngressAndStress() {
+  using pager::RequestState;
+  size_t length = 0;
+  auto inspect = [&](const char *text) { return pager::inspectRequest(text, strlen(text), length); };
+  CHECK(inspect("GET /resources HTTP/1.1\r\nHost: pager\r\n") == RequestState::Incomplete);
+  CHECK(inspect("GET /resources HTTP/1.1\r\nHost: pager\r\n\r\n") == RequestState::Accepted);
+  const char *form = "POST /config HTTP/1.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 4\r\n\r\nx=32";
+  CHECK(inspect(form) == RequestState::Accepted && length == strlen(form));
+  CHECK(inspect("POST / HTTP/1.1\r\nContent-Length: 9999999999999\r\n\r\n") == RequestState::TooLarge);
+  CHECK(inspect("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n") == RequestState::Invalid);
+  CHECK(inspect("POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 1\r\n\r\n") == RequestState::Invalid);
+  CHECK(inspect("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n") == RequestState::Invalid);
+  CHECK(inspect("POST / HTTP/1.1\r\nContent-Type: multipart/form-data\r\n\r\n") == RequestState::Invalid);
+  CHECK(inspect("GET / HTTP/1.1\rX\r\n\r\n") == RequestState::Invalid);
+  char longHeader[pager::kHttpHeaders];
+  memset(longHeader, 'x', sizeof(longHeader));
+  CHECK(pager::inspectRequest(longHeader, sizeof(longHeader), length) == RequestState::TooLarge);
+
+  LineBuffer<8> line;
+  for (unsigned i = 0; i < 100; ++i) CHECK(line.feed('x') == LineResult::Pending);
+  for (char c : "AT_OK") if (c) CHECK(line.feed(c) == LineResult::Pending);
+  CHECK(line.feed('\r') == LineResult::Discarded);
+  CHECK(line.feed('\n') == LineResult::Pending);
+  CHECK(line.feed('A') == LineResult::Pending);
+  CHECK(line.feed('\r') == LineResult::Ready && strcmp(line.data(), "A") == 0);
+
+  uint32_t start = UINT32_MAX - 1000;
+  Session session;
+  session.challenge(123, start);
+  Snapshot snapshot{};
+  CHECK(decodeSnapshot(snapshotFrame(kCALL), 3, snapshot) == DecodeResult::Ok);
+  uint32_t epoch = snapshot.serverEpoch;
+  for (unsigned i = 0; i < 1200; ++i) {
+    uint32_t now = start + 1000 * (i + 1);
+    snapshot.serverEpoch = epoch + i;
+    snapshot.entryId = 42 + i / 3;
+    snapshot.status = i % 3 == 0 ? QueueStatus::Waiting :
+                      i % 3 == 1 ? QueueStatus::Served : QueueStatus::Cancelled;
+    CHECK(session.accept(snapshot, now));
+    CHECK(!session.accept(snapshot, now + 1));  // cada duplicata é rejeitada
+    CHECK(session.screen(now) == (i % 3 == 0 ? Screen::Waiting :
+                                  i % 3 == 1 ? Screen::Called : Screen::Cancelled));
+    if (i % 3 == 1) CHECK(session.alertRemaining(now) <= 120000);
+  }
+  session.tick(start + 1200000 + kQueueStaleMs);
+  CHECK(session.screen(start + 1200000 + kQueueStaleMs) == Screen::Stale);
+  CHECK(session.screen(start + 1200000) == Screen::Stale);  // não reaparece após um giro completo
+}
+
 // Recebe do teste de aceitação os downlinks reais que passaram pelo gateway.
 static int replay() {
   unsigned long long establishment;
@@ -158,6 +221,7 @@ static int replay() {
 int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--replay") == 0) return replay();
   checkSnapshots();
+  checkIngressAndStress();
   // CRC-8/SMBUS: valor de verificacao padrao.
   CHECK(crc8(reinterpret_cast<const uint8_t *>("123456789"), 9) == 0xF4);
 

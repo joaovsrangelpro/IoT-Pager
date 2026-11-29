@@ -15,6 +15,7 @@ from psycopg.conninfo import conninfo_to_dict
 import app
 import lora_protocol as wire
 import queue_radio
+import pager_settings
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,10 @@ class VersionTwoTest(unittest.TestCase):
         for name, args in inputs.items():
             with self.subTest(name=name):
                 self.assertEqual(wire.encode_snapshot(*args).hex().upper(), VECTORS[name])
+        long_call = wire.encode_snapshot(3, 42, "served", 0, 8, None, 1760000002, 20, 123, call_timeout=300)
+        self.assertEqual(long_call.hex().upper(), VECTORS["CALL_LONG"])
+        conflict = wire.encode_snapshot(3, 0, "unavailable", 0, 8, None, 1760000003, 0, 123)
+        self.assertEqual(conflict.hex().upper(), VECTORS["CONFLICT"])
         self.assertEqual(wire.decode_presence(bytes.fromhex(VECTORS["PRESENCE"]), 10),
                          {"establishment_id": str(STATION), "nonce": 123, "reason": "boot"})
 
@@ -76,13 +81,40 @@ class VersionTwoTest(unittest.TestCase):
 
     def test_call_expiry_has_no_database_side_effects(self):
         now = 1760000000
-        for offset, expected in [(299, "served"), (300, "available"), (None, "available")]:
-            called = None if offset is None else now - offset
-            row = ("pager-a", STATION, 123, 42, "served", called, 0, 4, 12, None, now)
-            snapshot = queue_radio.downlink(row)
-            self.assertEqual(snapshot["status"], expected)
-            self.assertEqual(snapshot["entry_id"], "42")
-            self.assertEqual(snapshot["people"], 12)
+        for timeout in (120, 300):
+            for offset, expected in [(timeout - 1, "served"), (timeout, "available"), (None, "available")]:
+                with self.subTest(timeout=timeout, offset=offset):
+                    called = None if offset is None else now - offset
+                    row = ("pager-a", STATION, 123, 42, "served", called, 0, 4, 12, None, now)
+                    snapshot = queue_radio.downlink(row, timeout=timeout)
+                    self.assertEqual(snapshot["status"], expected)
+                    self.assertEqual(snapshot["entry_id"], "42")
+                    self.assertEqual(snapshot["people"], 12)
+                    if called is None:
+                        self.assertEqual(snapshot["issue"], "invalid_served_at")
+                    if expected == "served":
+                        self.assertEqual(snapshot["expires_epoch"], called + timeout)
+
+    def test_service_configuration_blocks_incomplete_live_publish(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(pager_settings.call_timeout(), 120)
+            self.assertEqual(pager_settings.downlink_mode(), "dry-run")
+        common = {"TTN_APP_ID": "pager-test", "PAGER_TTN_REGION": "lab",
+                  "PAGER_TTN_UP_DR": "DR3", "PAGER_TTN_RX2_DR": "DR8",
+                  "PAGER_TTN_CLASS": "C", "PAGER_TTN_MAX_UP_BYTES": "14",
+                  "PAGER_TTN_MAX_DOWN_BYTES": "33", "PAGER_DOWNLINK_MODE": "replace"}
+        with mock.patch.dict(os.environ, common, clear=True):
+            with self.assertRaises(ValueError):
+                pager_settings.downlink_mode()
+        with mock.patch.dict(os.environ, common | {"PAGER_TTN_QUEUE_EXCLUSIVE": "1"}, clear=True):
+            self.assertEqual(pager_settings.downlink_mode(), "replace")
+        with mock.patch.dict(os.environ, common | {"PAGER_DOWNLINK_MODE": "push", "PAGER_TTN_MAX_UP_BYTES": "11"}, clear=True):
+            with self.assertRaises(ValueError):
+                pager_settings.downlink_mode()
+        with mock.patch.dict(os.environ, {"PAGER_CALL_TIMEOUT_SECONDS": "512"}, clear=True):
+            with self.assertRaises(ValueError):
+                pager_settings.call_timeout()
+
 
 
 TEST_DSN = os.environ.get("PAGER_TEST_POSTGRES_DSN")
@@ -131,7 +163,7 @@ class LocalPostgresTest(unittest.TestCase):
         connection_patch = mock.patch.object(app.db, "connect_db", side_effect=lambda: psycopg.connect(TEST_DSN))
         connection_patch.start()
         self.addCleanup(connection_patch.stop)
-        env_patch = mock.patch.dict(os.environ, {"PAGER_GATEWAY_TOKEN": "test-gateway-token", "TTN_APP_ID": "pager-tests"})
+        env_patch = mock.patch.dict(os.environ, {"PAGER_GATEWAY_TOKEN": "test-gateway-token", "TTN_APP_ID": "pager-tests", "PAGER_DOWNLINK_MODE": "dry-run", "PAGER_CALL_TIMEOUT_SECONDS": "120"})
         env_patch.start()
         self.addCleanup(env_patch.stop)
         self.client = app.app.test_client()
@@ -286,12 +318,12 @@ class LocalPostgresTest(unittest.TestCase):
         collect(22)  # C: pager-a moves to first position
         self.assertEqual(self.client.post("/establishments/3/queue/11/serve").status_code, 302)
         collect(33)  # D: call, with a real served_at set by Flask
-        collect(310)  # E: expiration on server
+        collect(130)  # E: expiration on server
         self.insert(13, user=1, device="pager-a", joined=self.now)
-        collect(321)  # G: new order replaces the previous one
+        collect(141)  # G: new order replaces the previous one
         self.assertEqual(self.client.post("/establishments/3/queue/13/cancel").status_code, 302)
-        collect(332)  # F: cancellation without alert
-        collect(343)  # unchanged: no transmission
+        collect(152)  # F: cancellation without alert
+        collect(163)  # unchanged: no transmission
 
         process = subprocess.run(["node", "tests/test_node_red.js", "--replay"], cwd=ROOT,
             input=json.dumps({"app": "pager-tests", "steps": steps, "presences": presences}),
@@ -312,8 +344,50 @@ class LocalPostgresTest(unittest.TestCase):
                     step = steps[i]
                     item = next(r for r in messages[i] if r["device"] == device)
                     if i == 4:  # local expiry before any expiry downlink arrives
-                        records.append("309000 1 tick")
+                        records.append("129000 1 tick")
                     records.append(f'{(step["epoch"] - epoch) * 1000} {screen} {item["hex"]}')
-                records.append("345000 5 disconnect")  # H
+                records.append("165000 5 disconnect")  # H
                 subprocess.run([replay, "--replay"], input="\n".join(records) + "\n",
                                text=True, check=True)
+
+    def test_external_writers_and_queue_stress(self):
+        self.connection.execute("""
+            INSERT INTO public.clientes (id, nome, cpf)
+            SELECT n, 'Teste ' || n, 'F' || n FROM generate_series(100,579) n;
+            INSERT INTO public.iot_pager_queue_entry (id,user_id,establishment_id,party_size,joined_at)
+            SELECT n, n, CASE WHEN n % 2 = 0 THEN 3 ELSE 4294967299 END,
+                   (n % 6) + 1, NOW() - INTERVAL '20 minutes'
+            FROM generate_series(100,579) n;
+        """)
+        # A criação, os metadados e a associação abaixo vêm de uma conexão externa.
+        self.connection.execute("""
+            UPDATE public.iot_pager_queue_entry
+            SET lora_modem_id='stress-pager', reservation_code='reserva-ficticia-123',
+                telegram_chat_id=-4321
+            WHERE id=578
+        """)
+        state = self.snapshots(("stress-pager", 3))["stress-pager"]
+        self.assertEqual((state["position"], state["groups"]), (240, 240))
+        self.assertNotIn("reservation_code", state)
+        self.assertNotIn("telegram_chat_id", state)
+        self.connection.execute("UPDATE public.iot_pager_queue_entry SET party_size=10 WHERE id % 2 = 0")
+        state = self.snapshots(("stress-pager", 3))["stress-pager"]
+        self.assertEqual(state["people"], 2400)
+        self.connection.execute("UPDATE public.iot_pager_queue_entry SET lora_modem_id=' STRESS-PAGER ' WHERE id=579")
+        state = self.snapshots(("stress-pager", 3))["stress-pager"]
+        self.assertEqual((state["status"], state["issue"], state["entry_id"]),
+                         ("unavailable", "conflicting_assignment", "0"))
+        self.connection.execute("UPDATE public.iot_pager_queue_entry SET lora_modem_id=NULL WHERE id=579")
+        self.connection.execute("""
+            UPDATE public.iot_pager_queue_entry SET status='served', served_at=NOW()
+            WHERE id % 2 = 0 AND id < 578;
+            UPDATE public.iot_pager_queue_entry SET status='cancelled' WHERE id % 2 = 1;
+        """)
+        state = self.snapshots(("stress-pager", 3))["stress-pager"]
+        self.assertEqual((state["position"], state["groups"]), (1, 1))
+        self.connection.execute("UPDATE public.iot_pager_queue_entry SET status='served' WHERE id=578")
+        state = self.snapshots(("stress-pager", 3))["stress-pager"]
+        self.assertEqual((state["status"], state["issue"]), ("available", "invalid_served_at"))
+        self.assertEqual(self.connection.execute("""
+            SELECT reservation_code, telegram_chat_id, served_at FROM public.iot_pager_queue_entry WHERE id=578
+        """).fetchone(), ("reserva-ficticia-123", -4321, None))

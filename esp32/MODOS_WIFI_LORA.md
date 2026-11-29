@@ -68,8 +68,7 @@ validados fisicamente** na integração A3.
   - Mostra a rede, o IP e o estado no e-paper, e sincroniza o horário por NTP
     (UTC−3).
   - O SoftAP é fechado 2 min depois da conexão.
-  - O modem LoRa também é iniciado nesse modo. Assim a página mostra o DevEUI
-    e o modem já tenta o JOIN antes da troca de modo.
+  - O modem é sondado pela UART para mostrar o DevEUI. JOIN e uplink só são solicitados após habilitar a operação LoRaWAN.
 - **LORA_OPERATION**
   - Desliga o Wi-Fi e o servidor HTTP.
   - Recebe downlinks na classe C e envia um uplink de presença ao conectar,
@@ -84,9 +83,9 @@ Persistência na NVS, namespace `pager`:
 
 | Chave | Conteúdo |
 |---|---|
-| `config` | ID, nome do pager, nome do local e URL. Aceita a configuração anterior de dois campos. |
+| `config` | ID, nome, local, link do Telegram e opção LoRaWAN. Aceita campos antigos, com LoRaWAN inicialmente desabilitado. |
 | `mode` | 0 = Wi-Fi, 1 = LoRa. |
-| `wifi_ssid`, `wifi_pass` | Rede salva pela página. |
+| `wifi` | Rede gravada em uma chave. As chaves anteriores continuam sendo lidas na migração. |
 | `ap_pass` | Senha do SoftAP. |
 | `queue` | Chave legada. A operação A3 começa uma sessão nova e ignora esse cache. |
 
@@ -129,8 +128,7 @@ são provisionadas no modem e no TTN. Consulte o [protocolo v2](../PROTOCOL.md)
 para payload, ordenação, compatibilidade e expiração.
 
 O módulo `tela` possui uma instância do SSD1680 com fontes U8g2,
-atualização parcial, completa periódica e nova tentativa quando o BUSY
-não aparece. O desenho muda por estado, relógio e campos visíveis.
+atualização parcial e completa periódica em tarefa isolada com mailbox de uma posição. BUSY preso é observado, com tentativa limitada de recuperação. O desenho muda por estado, relógio e campos visíveis.
 A tela de fila usa o layout do colega, com posição em destaque,
 contagem de grupos e estimativa. O QR aparece quando há link HTTPS configurado.
 

@@ -115,17 +115,22 @@ DecodeResult decodeSnapshot(const RxFrame &frame, uint64_t establishmentId, Snap
   if ((data[0] & 0xF0) != 0x20) return DecodeResult::WrongType;
   if (crc8(data, kSnapshotSize - 1) != data[kSnapshotSize - 1]) return DecodeResult::BadCrc;
   uint8_t status = data[0] & 0x0F;
-  if (status > uint8_t(QueueStatus::Available)) return DecodeResult::BadStatus;
+  if (status > uint8_t(QueueStatus::Unavailable)) return DecodeResult::BadStatus;
+  auto state = QueueStatus(status);
+  bool served = state == QueueStatus::Served;
+  bool waiting = state == QueueStatus::Waiting;
+  uint16_t packed = readU16(data + 26);
+  uint16_t timeout = served ? ((data[21] & 3) << 7) | (packed >> 9) : 0;
+  uint16_t age = served ? packed & 0x1FF : 0;
   Snapshot value = {readU64(data + 1), readU64(data + 9), readU16(data + 17),
-                    readU16(data + 19), data[21], readU32(data + 22),
-                    readU16(data + 26), readU32(data + 28), QueueStatus(status)};
+                    readU16(data + 19), served ? kUnknownWait : data[21], readU32(data + 22),
+                    age, timeout, readU32(data + 28), state};
   if (value.establishmentId != establishmentId) return DecodeResult::OtherEstablishment;
-  bool waiting = value.status == QueueStatus::Waiting;
   if (!value.establishmentId || value.establishmentId > INT64_MAX || value.entryId > INT64_MAX ||
-      (!value.entryId && value.status != QueueStatus::Available) ||
-      value.serverEpoch < kMinEpoch || !value.nonce || value.servedAge >= 300 ||
-      (value.status != QueueStatus::Served && value.servedAge) ||
-      (waiting && (!value.position || value.position > value.groups)) ||
+      (!value.entryId && state != QueueStatus::Available && state != QueueStatus::Unavailable) ||
+      (state == QueueStatus::Unavailable && value.entryId) || value.serverEpoch < kMinEpoch ||
+      !value.nonce || (served && ((data[21] & 0xFC) != 0x80 || age >= timeout)) ||
+      (!served && packed) || (waiting && (!value.position || value.position > value.groups)) ||
       (!waiting && (value.position || value.waitMinutes != kUnknownWait))) {
     return DecodeResult::BadFields;
   }
@@ -187,6 +192,7 @@ const char *statusText(QueueStatus status) {
     case QueueStatus::Served: return "SUA VEZ!";
     case QueueStatus::Cancelled: return "CANCELADO";
     case QueueStatus::Available: return "DISPONIVEL";
+    case QueueStatus::Unavailable: return "INDISPONIVEL";
   }
   return "?";
 }
