@@ -1,5 +1,10 @@
 # Relatório de confiabilidade e prontidão de software
 
+Este relatório registra a etapa anterior. A FBR acrescentou perfis de Flash,
+pré-verificação de upload, exercícios no Wokwi e correção de POST em TCP
+segmentado. Consulte [FINAL_BENCH_READINESS_REPORT.md](FINAL_BENCH_READINESS_REPORT.md)
+para os resultados recentes.
+
 ## Escopo e baseline
 
 O trabalho começou em `integration/pager-final`, no commit `8dc6d32`. `main` e `origin/main` estavam em `f767219`. A pasta local `.vscode/` e os ZIPs foram preservados. A baseline foi conferida antes da implementação com 18 testes Python no PostgreSQL descartável, suíte C++ e funções Node-RED. `esp32s3` e `meta3` compilaram. A baseline usava 52.072 B de RAM estática e 1.243.835 B (placa) ou 1.243.363 B (simulação) de Flash.

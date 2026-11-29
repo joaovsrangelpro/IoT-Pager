@@ -1,0 +1,14 @@
+SINTÉTICO — somente teste do analisador, nunca uma coleta física
+15:00:00 IoT Pager - servidor de configuracoes
+15:00:02 Modo: LORA_OPERATION
+15:00:03 reset=power-on flash_config=16777216 psram_init=0 psram_total=0 psram_livre=0 interno_livre=80000 interno_min=79000 bloco_max=55000 stack_loop=2800 stack_tela=1500 stack_saidas=1700 rx_ok=1 rx_rejeitados=0 tela_refresh=2 tela_falhas=0 reconexoes_lora=0
+15:01:03 reset=power-on flash_config=16777216 interno_livre=79800 interno_min=79000 bloco_max=54800 stack_loop=2600 stack_tela=1400 stack_saidas=1700 rx_ok=2
+15:02:03 reset=power-on flash_config=16777216 interno_livre=79500 interno_min=79000 bloco_max=54200 rx_ok=4
+15:03:03 [RX] epoch=1795975311 port=10 bytes=33 entrada=42 pos=0 estado=SUA VEZ!
+15:03:03 reset=power-on flash_config=16777216 interno_livre=70000 interno_min=69000 bloco_max=45100 rx_ok=6
+15:04:03 reset=power-on flash_config=16777216 interno_livre=69800 interno_min=68900 bloco_max=45000 rx_ok=8
+15:04:20 [LoRa] sem resposta para 'AT'
+15:05:03 reset=power-on flash_config=16777216 interno_livre=69500 interno_min=68300 bloco_max=44700 rx_ok=9 rx_rejeitados=2 tela_refresh=8 tela_falhas=1 reconexoes_lora=1
+15:06:03 IoT Pager - servidor de configuracoes
+15:06:05 Modo: WIFI_CONFIG
+15:06:06 reset=task watchdog flash_config=16777216 interno_livre=61000 interno_min=58000 bloco_max=10400 stack_loop=800 stack_tela=1500 stack_saidas=1600 rx_ok=1 rx_rejeitados=1 tela_refresh=1 tela_falhas=0 reconexoes_lora=0

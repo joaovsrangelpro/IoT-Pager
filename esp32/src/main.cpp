@@ -102,6 +102,10 @@ bool crashCountCleared = false;
 LineBuffer<160> serialLine;
 uint32_t uplinks = 0, rxAccepted = 0, rxRejected = 0, reconnects = 0;
 bool displayTest = false;
+#ifdef PAGER_WOKWI_SIMULATION
+bool simulatedRadio = false;
+bool simulatedLink = false;
+#endif
 bool memoryTrace = false;
 uint32_t lastMemorySample = 0;
 constexpr uint32_t kInternalByteHeap = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
@@ -389,6 +393,9 @@ String redeAtual() {
 }
 
 void entrarWifi() {
+#ifdef PAGER_WOKWI_SIMULATION
+  simulatedRadio = simulatedLink = false;
+#endif
   outputs::set(outputs::Mode::Off);
   diagnosticScreen = displayTest = false;
   diagnostics = false;
@@ -421,10 +428,17 @@ void entrarErro(const String &title, const String &detail, DeviceMode retryMode)
 
 // ---------------------------------------------------------------- LoRa
 
+bool radioReady() {
+#ifdef PAGER_WOKWI_SIMULATION
+  if (simulatedRadio) return simulatedLink;
+#endif
+  return modem.phase() == LoraModem::Phase::Joined;
+}
+
 void atualizarSaidas(unsigned long now) {
   if (mode != DeviceMode::LORA_OPERATION) return;
   using outputs::Mode;
-  if (modem.phase() != LoraModem::Phase::Joined) outputs::set(Mode::Off);
+  if (!radioReady()) outputs::set(Mode::Off);
   else if (queueSession.screen(now) == pager::Screen::Called) {
     outputs::setAt(Mode::Called, queueSession.alertRemaining(now), now);
   } else if (queueSession.screen(now) == pager::Screen::Waiting) {
@@ -444,7 +458,7 @@ void rejeitarDownlink(const pager::RxFrame &frame, const char *reason) {
 }
 
 void tratarDownlink(const pager::RxFrame &frame) {
-  if (mode != DeviceMode::LORA_OPERATION || modem.phase() != LoraModem::Phase::Joined) return;
+  if (mode != DeviceMode::LORA_OPERATION || !radioReady()) return;
   pager::Snapshot snapshot;
   auto result = pager::decodeSnapshot(frame, establishmentId, snapshot);
   if (result != pager::DecodeResult::Ok) {
@@ -483,9 +497,15 @@ void entrarLora() {
   WiFi.mode(WIFI_OFF);
   apActive = false;
   mode = DeviceMode::LORA_OPERATION;
-  salvarModo(true);
   helloSent = false;
   modem.end();
+#ifdef PAGER_WOKWI_SIMULATION
+  if (simulatedRadio) {
+    Serial.println("Modo: LORA_OPERATION (Wokwi, sem rádio)");
+    return;
+  }
+#endif
+  salvarModo(true);
   modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink, true);
   Serial.printf("Modo: %s (Wi-Fi desligado)\n", modeText(mode));
 }
@@ -531,11 +551,17 @@ TelaLora dadosTela(const pager::Session &session, pager::Screen screen, unsigned
                        (horaValida() ? uint32_t(time(nullptr)) : 0));
   info.servedAt = horario(snapshot.serverEpoch - snapshot.servedAge);
   info.callTimeout = snapshot.callTimeout;
-  info.remainingMinutes = (session.alertRemaining(now) + 59999) / 60000;
+  uint32_t remaining = session.alertRemaining(now);
+  info.remainingMinutes = (remaining + 59999) / 60000;
+  info.timedCall = screen == pager::Screen::Called && snapshot.serverEpoch;
+  info.callEnd = info.timedCall ? now + remaining : 0;
   return info;
 }
 
 String textoEnlace() {
+#ifdef PAGER_WOKWI_SIMULATION
+  if (simulatedRadio) return simulatedLink ? "WOKWI" : "SEM REDE";
+#endif
   switch (modem.phase()) {
     case LoraModem::Phase::Joined:
       if (modem.lastRxAt()) return "RECEBENDO " + String(modem.lastRssi()) + " dBm";
@@ -814,6 +840,13 @@ void imprimirEstado() {
   Serial.printf("LoRa: %s | DevEUI: %s\n", modem.phaseText(),
                 modem.hasDevEui() ? modem.devEui() : "-");
   const auto &snapshot = queueSession.latest();
+  static constexpr const char *screens[] = {"sincronizando", "disponível", "fila", "chamada",
+                                             "cancelado", "desatualizado", "indisponível"};
+  if (mode == DeviceMode::LORA_OPERATION) {
+    uint32_t now = millis();
+    Serial.printf("Tela: %s | alerta_ms=%lu\n", screens[unsigned(queueSession.screen(now))],
+                  static_cast<unsigned long>(queueSession.alertRemaining(now)));
+  }
   if (snapshot.serverEpoch) {
     Serial.printf("Fila: entrada %llu, posição %u, %s\n",
                   static_cast<unsigned long long>(snapshot.entryId), snapshot.position,
@@ -822,7 +855,38 @@ void imprimirEstado() {
 }
 
 void testeSerial(const String &command) {
-  if (command == "diag on" && digitalRead(kPinBotaoCentral) == LOW &&
+#ifdef PAGER_WOKWI_SIMULATION
+  if ((diagnostics || simulatedRadio) && command == "diag sync") {
+    if (!simulatedRadio) {
+      simulatedRadio = true;
+      entrarLora();
+    }
+    simulatedLink = true;
+    queueSession.challenge(1, millis());
+    Serial.println("[Wokwi] nonce 1, janela 45 s. RX usa sessão e saídas reais do firmware.");
+    return;
+  }
+  if (simulatedRadio) {
+    if (command == "diag off") voltarParaConfiguracao("diagnóstico Wokwi");
+    else if (command == "diag link off") {
+      simulatedLink = false;
+      queueSession.disconnect();
+      atualizarSaidas(millis());
+      Serial.println("[Wokwi] enlace interrompido. Use diag sync para restabelecer.");
+    } else if (command.startsWith("RX:")) {
+      pager::RxFrame frame;
+      if (pager::parseRxLine(command.c_str(), frame)) tratarDownlink(frame);
+      else Serial.println("[Wokwi] linha RX inválida.");
+    }
+    return;
+  }
+#endif
+#ifdef PAGER_WOKWI_SIMULATION
+  bool diagnosticAuthorized = true;  // simulação local não tem saídas reais
+#else
+  bool diagnosticAuthorized = digitalRead(kPinBotaoCentral) == LOW;
+#endif
+  if (command == "diag on" && diagnosticAuthorized &&
       (mode == DeviceMode::WIFI_CONFIG || mode == DeviceMode::WIFI_CONNECTED)) {
     diagnostics = true;
     diagnosticAt = millis();
@@ -945,6 +1009,12 @@ void processarWifi(unsigned long now) {
 
 void processarLora(unsigned long now) {
   queueSession.tick(now);
+#ifdef PAGER_WOKWI_SIMULATION
+  if (simulatedRadio) {
+    atualizarSaidas(now);
+    return;
+  }
+#endif
   if (modem.phase() == LoraModem::Phase::NoModem) {
     entrarErro("Modem LoRa ausente", "Sem resposta em GPIO47/48 (9600 baud)",
                DeviceMode::LORA_OPERATION);

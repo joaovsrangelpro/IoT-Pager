@@ -2,18 +2,22 @@
 
 ## Plataforma e evidência
 
-Os dois ambientes usam `esp32-s3-devkitc-1`, ESP32-S3 de 240 MHz, Arduino 3.3.0/ESP-IDF 5.5 e USB CDC nativo. O manifesto da placa descreve a variante N8 (8 MiB, sem PSRAM). O projeto sobrescreve a imagem para 16 MiB QIO e usa `esp32/partitions.csv` com dois slots de aplicativo de 0x640000 bytes, além de NVS, OTA e dados. O chip ESP32-S3 possui 512 KiB de SRAM on-chip. O relatório do PlatformIO usa 327.680 B para a métrica estática de DRAM do aplicativo. Nenhum desses números é o heap disponível em execução. [ESP32-S3 e memória](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/mem_alloc.html)
+Os ambientes usam ESP32-S3 de 240 MHz, Arduino 3.3.0/ESP-IDF 5.5 e USB CDC nativo. Os perfis físicos usam a mesma configuração de periféricos e diferem em imagem e layout. O alias `esp32s3` e `meta3` conservam 16 MiB. O manifesto genérico DevKitC-1 é N8, e a unidade física precisa ser verificada pelo `flash-id`. O chip tem 512 KiB de SRAM on-chip e o PlatformIO usa 327.680 B como referência de DRAM estática. Nenhum desses números representa heap disponível em execução. [ESP32-S3 e memória](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/system/mem_alloc.html)
 
-O relatório histórico da migração descreve uma unidade de 16 MiB de Flash e PSRAM física, mas a unidade e a placa do pager final ainda precisam ser identificadas. A imagem de 16 MiB destina-se a placas com capacidade física compatível. Uma N8 pode usar os GPIOs que estejam disponíveis na revisão, porém exige um perfil de partições compatível antes da gravação. `meta3` usa o build combinado para Wokwi e permite sinal de motor e URL de teste. `esp32s3` usa perfil físico com motor desligado por padrão e configura Wi-Fi pelo SoftAP ou pela rede local. A aplicação funciona sem PSRAM inicializada e não define `BOARD_HAS_PSRAM` nem pede buffers SPIRAM.
+Os cabeçalhos de bootloader inspecionados por esptool indicaram 8 ou 16 MiB segundo o ambiente, 80 MHz e DIO. O firmware não depende de PSRAM. Não define `BOARD_HAS_PSRAM` nem exige buffers SPIRAM. O perfil físico mantém motor desabilitado. `meta3` habilita apenas o sinal simulado, a URL de teste e a sessão local de diagnóstico Wokwi.
 
 ## Comparação de build
 
-| Ambiente | RAM estática ref. 8dc6d32 | RAM atual | Flash ref. | Flash atual | Margem do slot atual |
-|---|---:|---:|---:|---:|---:|
-| esp32s3 | 52.072 B | 52.560 B | 1.243.835 B | 1.229.943 B | 5.323.657 B |
-| meta3 | 52.072 B | 52.560 B | 1.243.363 B | 1.229.491 B | 5.324.109 B |
+Baseline `c2dd251` com 52.560 B de RAM estática em ambos os ambientes anteriores. O tamanho anterior de `esp32s3` é a referência comum para os dois perfis físicos.
 
-O slot é 6.553.600 B. A Flash fica em torno de 18,8%, dentro da meta de 80%. A RAM estática cresce principalmente com 276 B de QR e buffers/telemetria pequenos. A checagem de tamanho da partição terminou nos dois builds. O relatório auxiliar `esp-idf-size --ng` do pioarduino emite aviso de incompatibilidade com a versão dessa ferramenta. O ELF, o mapa e o comando de tamanho da toolchain forneceram os valores e a comparação independentes.
+| Ambiente | RAM estática | Flash anterior → atual | Slot de aplicativo | Ocupação | Margem |
+|---|---:|---:|---:|---:|---:|
+| `esp32s3_8mb` | 52.568 B | 1.229.943 → 1.230.659 B | 3.342.336 B | 36,8% | 2.111.677 B |
+| `esp32s3_16mb` | 52.568 B | 1.229.943 → 1.230.659 B | 6.553.600 B | 18,8% | 5.322.941 B |
+| `esp32s3` | 52.568 B | 1.229.943 → 1.230.659 B | 6.553.600 B | 18,8% | 5.322.941 B |
+| `meta3` | 52.568 B | 1.229.491 → 1.230.779 B | 6.553.600 B | 18,8% | 5.322.821 B |
+
+A ocupação permanece abaixo da meta de 80%. O relatório auxiliar `esp-idf-size --ng` pode emitir aviso de incompatibilidade. O build, o artefato final e a checagem principal terminaram nos quatro ambientes. Consulte [relatório FBR](FINAL_BENCH_READINESS_REPORT.md) para a discriminação de evidências físicas e emuladas.
 
 ## Onde a memória é usada
 
@@ -23,7 +27,7 @@ O slot é 6.553.600 B. A Flash fica em torno de 18,8%, dentro da meta de 80%. A 
 | U8g2 e fontes | Os símbolos das seis fontes restantes somam 52.629 B na Flash. O refinamento reutilizou a fonte de 18 pt e desenhou o relógio com primitivas, retirando 22.843 B em duas fontes |
 | QRCodeGFX | Dois buffers fixos de 138 B. Versão máxima 4, correção média e URL de até 60 bytes |
 | UART e Serial USB | Linha de 160 B em cada entrada, quadro binário provisório de 64 B e limite de 192 bytes por iteração. A UART tem buffers adicionais geridos pelo core/driver |
-| HTTP Arduino | 2.048 B de cabeçalho e 1.152 B de corpo por conexão. A pré-leitura usa buffer de stack de 2 KiB e sai antes da análise do servidor. O parser ainda aloca strings e argumentos com entrada limitada. A página e os campos permanecem limitados |
+| HTTP Arduino | 2.048 B de cabeçalho e 1.152 B de corpo por conexão. Uma janela de até 3.200 B de heap é alocada por cliente aceito, liberada no fechamento. O parser recebe somente o corpo declarado e termina com a janela de entrada de 2 s no servidor. Permanecem alocações limitadas de argumentos, buffers do Arduino e página HTML. A página e os campos permanecem limitados |
 | Configuração e NVS | Um buffer de 341 B para configuração e 97 B para Station durante a leitura. Os campos limitados usam `String` onde beneficia legibilidade e escaping |
 | Tarefas | Display com 5.120 B de stack alocada no heap, tarefa de saídas com 3.072 B e pilha `loopTask` do Arduino. O display tem mailbox de uma posição, com overhead de FreeRTOS. Estas alocações não aparecem no total estático do PlatformIO |
 | Wi-Fi/FreeRTOS/LwIP | Heap gerido pelas bibliotecas, incluindo buffers em SoftAP/STA, HTTP e NTP. `g_cnxMgr` (3.880 B) e `port_IntStack` (4.192 B) aparecem entre os maiores símbolos estáticos. TLS MQTT reside no Node-RED |

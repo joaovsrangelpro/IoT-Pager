@@ -99,7 +99,7 @@ class VersionTwoTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(pager_settings.call_timeout(), 120)
             self.assertEqual(pager_settings.downlink_mode(), "dry-run")
-        common = {"TTN_APP_ID": "pager-test", "PAGER_TTN_REGION": "lab",
+        common = {"TTN_APP_ID": "pager-test", "PAGER_TTN_REGION": "US915",
                   "PAGER_TTN_UP_DR": "DR3", "PAGER_TTN_RX2_DR": "DR8",
                   "PAGER_TTN_CLASS": "C", "PAGER_TTN_MAX_UP_BYTES": "14",
                   "PAGER_TTN_MAX_DOWN_BYTES": "33", "PAGER_DOWNLINK_MODE": "replace"}

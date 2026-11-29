@@ -13,6 +13,11 @@ constexpr uint32_t kQueueStaleMs = PAGER_STALE_MINUTES * 60000UL;
 
 enum class Screen { Connecting, Available, Waiting, Called, Cancelled, Stale, Unavailable };
 
+// Prazo absoluto de millis(), com comparações válidas durante rollover.
+constexpr bool deadlineReached(uint32_t now, uint32_t deadline) {
+  return uint32_t(now - deadline) < 0x80000000UL;
+}
+
 class Session {
  public:
   void challenge(uint32_t nonce, uint32_t now);

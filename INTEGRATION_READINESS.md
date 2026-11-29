@@ -23,17 +23,17 @@ A leitura periódica do Flask observa mudanças externas no próximo snapshot. O
 | Associação e escritores | Flask serializa; externos ainda pendentes | Fluxo do integrante e convenção SQL | Conflito gera estado seguro | Não / exclusividade global | Tentar escrita concorrente em banco isolado |
 | `served_at` externo | Campo oficial confirmado | Escritores de atendimento | Chamada sem timestamp fica indisponível para alerta | Não / chamadas desse escritor | Conferir atualização atômica no ambiente de teste |
 | Aplicação TTN e IDs | Nenhum valor de produção neste repo | `TTN_APP_ID` e etiqueta/Console | Gateway real desabilitado | Não / sim | Comparar tópico, DevEUI e ID real |
-| Região, DR e classe | Classe C requerida. Região/DR não confirmados | Modem/TTN, formulário do pager e `PAGER_TTN_*` | Sem rádio real e sem publicação habilitada | Não / sim | Validar canais, RX2 e 14 B/33 B no perfil real |
+| Região, DR e classe | Classe C requerida. Região/DR não confirmados | Modem/TTN, formulário e matriz `PAGER_TTN_*` | Sem rádio real e sem publicação habilitada | Não / sim | Validar canais, RX2 e 14 B/33 B no perfil real |
 | Propriedade da fila | Não confirmada | `PAGER_DOWNLINK_MODE`, exclusividade em ambos os serviços | Mantém dry-run por padrão | Não / sim | Inspecionar publicadores e eventos no Console |
 | MQTT | TLS, host e chave da aplicação pendentes | Node-RED e `.env` local | Sem broker real | Não / sim | Confirmar autenticação, leitura de eventos e fila |
 | Flask e Node-RED da equipe | URL e instância pendentes | Ambiente de cada serviço | Loopback cobre teste | Não / sim | Confirmar HTTPS, segredo compartilhado e requisição |
 | Grafana | Classic e v2 preparados | Grafana e UID PostgreSQL | Operação do pager continua | Não / apenas painel | Identificar versão, importar e comparar dados |
 | GPIO e revisão ESP32 | Perfil provisório DevKitC-1 | `esp32/src/pager_pins.h` | Pinagem pode exigir revisão antes de energizar | Não / hardware | Conferir serigrafia, níveis, conectores e continuidade |
-| Flash e PSRAM | Build 16 MiB, PSRAM dispensável, capacidade física não confirmada na unidade atual | PlatformIO e medição `mem` | Compatibilidade de partição em aberto | Não / bancada | Medir Flash física e verificar partição |
+| Flash e PSRAM | Perfis 8/16 MiB, PSRAM dispensável, capacidade física a detectar | PlatformIO e medição `mem` | Compatibilidade de partição em aberto | Não / bancada | Rodar tools/detect_esp32.py antes da gravação e confirmar partição em mem |
 | LED RGB | Assumido endereçável, brilho provisório 48/255 | Perfil de build e montagem | LED real sem aceite | Não / LED | Confirmar tipo, alimentação e DIN |
 | Driver do motor | Polaridade e circuito pendentes, motor físico desabilitado | Perfil e circuito definitivo | Motor físico permanece desligado | Não / motor | Medir nível de reset, corrente e corte |
 | Alimentação | Fonte e capacidade de pico pendentes | Montagem da equipe | Risco de brownout | Não / bancada | Medir picos com fonte e carga real |
 | Quantidade de pagers | Gateway comporta 64 vínculos por ciclo, quantidade real pendente | Planejamento e orçamento TTN | Capacidade de demonstração em aberto | Não / escala | Contar módulos e testar sessões simultâneas |
 | Prazo de atendimento | 120 s provisórios | `PAGER_CALL_TIMEOUT_SECONDS` no Flask | Padrão operacional já disponível | Não / aprovação da regra | Confirmar com a equipe e medir pela hora oficial |
 
-Use [DEPLOYMENT.md](DEPLOYMENT.md) para preencher as variáveis. Use [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md) para registrar a validação, inclusive as etapas físicas e o ensaio de 24 h.
+Use [BENCH_QUICKSTART.md](BENCH_QUICKSTART.md) para a sequência da aula. Use [DEPLOYMENT.md](DEPLOYMENT.md) para preencher as variáveis. Use [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md) para registrar a validação, inclusive as etapas físicas e o ensaio de 24 h.

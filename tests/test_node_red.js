@@ -93,7 +93,7 @@ for (const node of nodes) {
 }
 assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
 Object.assign(settings, {
-  PAGER_DOWNLINK_MODE: "replace", PAGER_TTN_REGION: "lab", PAGER_TTN_UP_DR: "DR3",
+  PAGER_DOWNLINK_MODE: "replace", PAGER_TTN_REGION: "US915", PAGER_TTN_UP_DR: "DR3",
   PAGER_TTN_RX2_DR: "DR8", PAGER_TTN_CLASS: "C", PAGER_TTN_MAX_UP_BYTES: "14",
   PAGER_TTN_MAX_DOWN_BYTES: "33", PAGER_TTN_MQTT_READY: "1",
   PAGER_TTN_MQTT_HOST: "broker.example.test",
@@ -102,6 +102,12 @@ Object.assign(settings, {
 });
 assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" }); // exclusivity missing
 settings.PAGER_TTN_QUEUE_EXCLUSIVE = "1";
+settings.PAGER_TTN_UP_DR = "DR0";
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
+settings.PAGER_TTN_UP_DR = "DR3";
+settings.PAGER_TTN_RX2_DR = "DR2";
+assert.deepEqual(invoke("pager-config", {}), { action: "disconnect" });
+settings.PAGER_TTN_RX2_DR = "DR8";
 assert.deepEqual(invoke("pager-config", {}), { action: "connect" });
 assert.equal(invoke("pager-up-validate", { ...uplink(), topic: "v3/other/devices/pager-test/up" }), null);
 const simulated = uplink();

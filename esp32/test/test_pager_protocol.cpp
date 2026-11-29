@@ -85,8 +85,20 @@ static void checkSnapshots() {
   CHECK(longer.alertRemaining(1000) > 270000);
   CHECK(longer.accept(conflict, 2000));
   CHECK(longer.screen(2000) == Screen::Unavailable && !longer.alertRemaining(2000));
-  RxFrame legacy = snapshotFrame("210000000000000003000000000000002A00000008FF68E7780200140000007B87");
+  RxFrame legacy = snapshotFrame(kCALL_PREVIOUS);
   CHECK(decodeSnapshot(legacy, 3, update) == DecodeResult::BadFields);
+  CHECK(crc8(legacy.data, legacy.size - 1) == legacy.data[legacy.size - 1]);
+  legacy.data[0] = 0x31;  // revisão de tipo inexistente, com CRC válido
+  legacy.data[legacy.size - 1] = crc8(legacy.data, legacy.size - 1);
+  CHECK(decodeSnapshot(legacy, 3, update) == DecodeResult::WrongType);
+  Session rebooted;
+  CHECK(!rebooted.accept(call, 1000));
+  rebooted.challenge(124, 1000);
+  CHECK(!rebooted.accept(call, 1500));  // mensagem retida da sessão anterior
+  CHECK(rebooted.screen(1500) == Screen::Connecting);
+  call.nonce = 123;
+  CHECK(!deadlineReached(UINT32_MAX - 5, 9));
+  CHECK(deadlineReached(9, 9) && deadlineReached(11, 9));
   CHECK(decodeSnapshot(snapshotFrame(kCANCEL), 3, cancelled) == DecodeResult::Ok);
   Session session;
   uint32_t start = UINT32_MAX - 1500;

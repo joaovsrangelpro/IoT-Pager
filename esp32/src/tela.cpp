@@ -36,6 +36,8 @@ struct Frame {
   Kind kind;
   pager::Screen screen;
   uint64_t establishmentId;
+  uint32_t callEnd;
+  bool timedCall;
   uint16_t position, groups, callTimeout;
   uint8_t waitMinutes, remainingMinutes;
   bool configured, softAp;
@@ -92,7 +94,7 @@ void header(const String &title) {
 // Desenha somente se algo mudou. Troca de tela ou muitas parciais seguidas
 // usam atualizacao completa; o restante usa a parcial (display(true)).
 template <typename Draw>
-void refresh(Kind kind, const String &signature, Draw draw) {
+void refresh(Kind kind, const String &signature, Draw draw, bool timedCall = false, uint32_t callEnd = 0) {
   bool retryAbsent = !detected && millis() - lastFullAt >= 60000;
   // Um BUSY travado poderia levar a vários timeouts seguidos na biblioteca.
   if (digitalRead(kPinEpaperBusy) == HIGH) {
@@ -114,6 +116,7 @@ void refresh(Kind kind, const String &signature, Draw draw) {
   }
   draw();
   unsigned long started = millis();
+  if (timedCall && pager::deadlineReached(started, callEnd)) return;
   epd.display(!full);
   ++refreshCount;
   unsigned long elapsed = millis() - started;
@@ -248,7 +251,7 @@ void renderLora(const TelaLora &info) {
         break;
     }
     text(6, 126, u8g2_font_helvR08_te, fit(footer, u8g2_font_helvR08_te, 282));
-  });
+  }, info.timedCall, info.callEnd);
 }
 
 void renderError(const String &title, const String &detail, const String &hint) {
@@ -266,11 +269,16 @@ void run(void *) {
   Frame current{};
   Frame next{};
   for (;;) {
-    if (xQueueReceive(queue, &next, pdMS_TO_TICKS(1000)) == pdPASS) {
-      if (memcmp(&next, &current, sizeof(Frame)) == 0 &&
-          (detected || millis() - lastFullAt < 60000)) continue;
-      memcpy(&current, &next, sizeof(Frame));
-    } else if (detected || millis() - lastFullAt < 60000) continue;
+    bool received = xQueueReceive(queue, &next, pdMS_TO_TICKS(1000)) == pdPASS;
+    if (!received) memcpy(&next, &current, sizeof(Frame));
+    if (next.timedCall && pager::deadlineReached(millis(), next.callEnd)) {
+      next.screen = pager::Screen::Available;
+      next.timedCall = false;
+      next.callEnd = 0;
+    }
+    if (memcmp(&next, &current, sizeof(Frame)) == 0 &&
+        (detected || millis() - lastFullAt < 60000)) continue;
+    memcpy(&current, &next, sizeof(Frame));
     switch (current.kind) {
       case Kind::None: break;
       case Kind::Wifi:
@@ -281,7 +289,8 @@ void run(void *) {
       case Kind::Lora:
         renderLora({current.device, current.establishment, current.screen, current.position,
                     current.groups, current.waitMinutes, current.qr, current.status,
-                    current.clock, current.servedAt, current.remainingMinutes, current.callTimeout});
+                    current.clock, current.servedAt, current.remainingMinutes, current.callTimeout,
+                    current.callEnd, current.timedCall});
         break;
       case Kind::Error: renderError(current.status, current.detail, current.hint); break;
     }
@@ -332,6 +341,8 @@ void showLora(const TelaLora &info) {
   frame.waitMinutes = info.waitMinutes;
   frame.remainingMinutes = info.remainingMinutes;
   frame.callTimeout = info.callTimeout;
+  frame.callEnd = info.callEnd;
+  frame.timedCall = info.timedCall;
   copy(frame.device, info.device);
   copy(frame.establishment, info.establishment);
   copy(frame.qr, info.qrUrl);

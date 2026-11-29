@@ -50,7 +50,9 @@ em classe C e controla display, LED e vibração. O Grafana consulta o PostgreSQ
 
 - [DEPLOYMENT.md](DEPLOYMENT.md) contém configuração Flask, Node-RED, MQTT, TTN e Grafana.
 - [PROTOCOL.md](PROTOCOL.md) documenta a porta 10, os formatos binários e a migração v1.
+- [BENCH_QUICKSTART.md](BENCH_QUICKSTART.md) guia a aula, da identificação da Flash ao teste ponta a ponta.
 - [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md) contém GPIO, diagnóstico e testes físicos.
+- [FINAL_BENCH_READINESS_REPORT.md](FINAL_BENCH_READINESS_REPORT.md) registra builds, testes, simulação e pendências.
 - [INTEGRATION_REPORT.md](INTEGRATION_REPORT.md) registra a integração de referência.
 - [RELIABILITY_REPORT.md](RELIABILITY_REPORT.md) registra correções e validação de software.
 - [MEMORY_BUDGET.md](MEMORY_BUDGET.md) reúne orçamento e comandos de medição.
@@ -66,7 +68,8 @@ compilação release, USB CDC e flash de 16 MB. O filtro compila os módulos na 
 ```text
 esp32/
 ├── platformio.ini       configuração de compilação
-├── partitions.csv      tabela oficial Arduino-ESP32 para 16 MB
+├── partitions_8mb.csv  layout de 8 MiB
+├── partitions_16mb.csv layout de 16 MiB
 ├── merge_firmware.py   combina bootloader, partições e aplicação
 ├── diagram.json        ESP32-S3 e simulação do botão e dos sinais de alerta
 ├── wokwi.toml          firmware e encaminhamento da porta HTTP
@@ -76,8 +79,14 @@ esp32/
 └── src/main.cpp        máquina de estados, HTTP e integração dos módulos
 ```
 
-Para gravar na placa física, use o ambiente padrão `esp32s3` (`pio run -e esp32s3 -t upload`)
-e siga [esp32/MIGRACAO_ESP32S3.md](esp32/MIGRACAO_ESP32S3.md). As instruções abaixo tratam do Wokwi.
+Para a placa física, identifique a Flash com `python3 tools/detect_esp32.py` e
+use `esp32s3_8mb` ou `esp32s3_16mb`. A capacidade e a porta são verificadas antes
+da gravação. `esp32s3` continua como alias de 16 MiB. Siga o
+[roteiro de bancada](BENCH_QUICKSTART.md) para gravar mediante autorização.
+
+Gere o ZIP de um commit pelo comando `python3 tools/package_bench.py` em um clone
+do Git. O ZIP contém fontes e `BENCH_COMMIT.txt`. Binários e credenciais ficam
+fora do pacote de código.
 
 Abra **a pasta `esp32/`** no VS Code com as extensões **PlatformIO IDE** e
 **Wokwi for VS Code**. No terminal do PlatformIO, compile:

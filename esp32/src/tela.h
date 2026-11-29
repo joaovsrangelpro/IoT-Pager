@@ -32,6 +32,8 @@ struct TelaLora {
   String servedAt;
   uint8_t remainingMinutes;
   uint16_t callTimeout;
+  uint32_t callEnd;
+  bool timedCall;
 };
 
 namespace tela {

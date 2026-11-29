@@ -50,11 +50,25 @@ Após boot ou reconexão, o primeiro downlink precisa ecoar o nonce em até 45 s
 
 Por padrão o firmware envia presença a cada 15 min, com duas tentativas limitadas de recuperação após 60 s e depois 120 s. Uma perda detectada do modem ou 35 min sem dado fresco torna o estado desatualizado. A consulta periódica do Node-RED, a cada 10 s, acompanha mudanças de qualquer escritor do PostgreSQL. Há deduplicação e uma nova tentativa após falha explícita. O mínimo entre envios em `replace` é 10 s. `push` usa pelo menos o intervalo configurado e aguarda evento terminal do TTN.
 
-O perfil de rádio precisa comportar pelo menos 14 B no uplink e 33 B no downlink, com margem para FOpts quando necessário. Confirme plano regional, canais, dwell time, DR de uplink e RX2 da classe C no dispositivo real. US915 DR0, por exemplo, oferece apenas 11 B de aplicação no uplink. Alguns modos AU915 com dwell time e DR baixo também podem limitar a carga. As chaves e a configuração de rádio permanecem no modem e no TTN. [LoRa Alliance](https://resources.lora-alliance.org/technical-specifications/rp002-1-0-4-regional-parameters) · [Planos TTN](https://www.thethingsnetwork.org/docs/lorawan/frequency-plans/) · [US915](https://www.thethingsnetwork.org/docs/lorawan/regional-parameters/us915/)
+### Matriz para habilitar rádio
+
+Os 14 B de uplink e 33 B de downlink são bytes de **FRMPayload** da aplicação. A capacidade nominal abaixo usa limites conservadores da especificação (com compatibilidade com repetidor, sem FOpts). Cabeçalhos LoRaWAN, MIC, FOpts e a política de dwell time/airtime continuam relevantes. Informe a capacidade efetiva verificada no modem e TTN em `PAGER_TTN_MAX_UP_BYTES` e `PAGER_TTN_MAX_DOWN_BYTES`. Use o DR mínimo que o dispositivo pode assumir com ADR. A verificação exige classe C, região e DR de uplink/RX2 explícitos, e FPort 10 no fluxo.
+
+| Região verificada | Uplink de 14 B | RX2 para 33 B | Bloqueios do perfil |
+|---|---|---|---|
+| AU915, dwell de uplink 0 | DR0–DR6, nominal 51/51/51/115/222/222/222 B | DR8–DR13, nominal 53/129/222/222/222/222 B | Dwell não informado, DR de outra faixa ou capacidade efetiva insuficiente |
+| AU915, dwell de uplink 1 | DR3–DR6, nominal 53/125/222/222 B | DR8–DR13, mesmo teto | DR0/DR1 indisponíveis nesse caso e DR2 limitado a 11 B |
+| US915 | DR1–DR4, nominal 53/125/222/222 B | DR8–DR13, mesmo teto | DR0 oferece 11 B. Outros DR opcionais dependem de nova verificação |
+| EU868 | DR0–DR5, nominal 51/51/51/115/222/222 B | DR0–DR5 com respectivos limites | DR opcionais ou plano do modem não confirmado |
+| Outras regiões | Fora da matriz implementada | Fora da matriz implementada | A operação permanece em dry-run até confirmar documentação e limites reais |
+
+Os valores da tabela são critérios de software. Nenhum perfil real do pager final foi confirmado. Confira frequência RX2, canais/sub-banda, revisão de firmware Radioenge, OTAA, parâmetros ADR, enquadramento e dados do gateway no TTN. Se um perfil falhar, escolha um DR/região compatível com o modem e a regulamentação local, ou mantenha o rádio desabilitado até decisão da equipe. [LoRa Alliance RP002-1.0.3, tabelas 12, 20 e 45](https://lora-alliance.org/wp-content/uploads/2021/05/RP002-1.0.3-FINAL-1.pdf) · [Planos de frequência do TTN](https://www.thethingsnetwork.org/docs/lorawan/frequency-plans/) · [Manual Radioenge](https://www.radioenge.com.br/wp-content/uploads/2021/08/Manual_LoRaWAN.pdf)
 
 A cadência padrão é de laboratório com orçamento suficiente. A rede comunitária publica 30 s de airtime de uplink e 10 downlinks por dispositivo por dia. Ajuste `PAGER_HEARTBEAT_MINUTES` e `PAGER_STALE_MINUTES` nas flags do PlatformIO e `PAGER_BINDING_TTL_MINUTES` no Node-RED para o plano adotado. Cada mudança publicada também consome downlink. [Política e calculadora TTN](https://www.thethingsnetwork.org/airtime-calculator)
 
 ## Migração v1 e v2 anterior
+
+A [migração coordenada](PROTOCOL_MIGRATION.md) cobre a ordem de atualização e rollback.
 
 O GET antigo sem `version=2` continua retornando v1 em `down/push`. O downlink v1 usa `01 | estabelecimento U32 | entrada U32 | posição U16 | status U8 | CRC`. A presença v1 usa `81 | estabelecimento U32 | última entrada U32 | motivo U8 | CRC`. Os estados v1 são 0, 1 e 2. A atualização de confiabilidade mantém FPort e tamanhos do v2, mas os bytes de atendimento do v2 anterior não têm prazo explícito. O firmware novo recusa esse formato de chamada e o anterior recusa chamadas novas. Troque gateway, Flask e firmware em conjunto e descarte os downlinks antigos da fila do pager de teste após verificar a propriedade da fila. Ao migrar cada pager, desative o publicador antigo, confirme classe C, grave o firmware v2 e confira a presença em FPort 10. O firmware A3 exige v2 para operar e verificar a validade da chamada. A alternativa CSV do ZIP foi substituída pelo teste serial binário.
 

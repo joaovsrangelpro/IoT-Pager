@@ -1,5 +1,7 @@
 # Migração do Wokwi para ESP32-S3 físico — IoT Pager
 
+Para gravação atual de 8 ou 16 MiB, use o [roteiro de bancada](../BENCH_QUICKSTART.md). Os parâmetros abaixo registram a migração histórica.
+
 Este documento registra a migração original da placa. Para o firmware A3
 atual, consulte [modos Wi-Fi/LoRa](MODOS_WIFI_LORA.md) e
 [aceitação física](../HARDWARE_ACCEPTANCE.md), incluindo o circuito do motor,
