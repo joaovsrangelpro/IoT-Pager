@@ -43,6 +43,12 @@ ALTER TABLE public.iot_pager_queue_entry
     ADD COLUMN IF NOT EXISTS lora_modem_id TEXT DEFAULT NULL,
     ADD COLUMN IF NOT EXISTS served_at TIMESTAMPTZ DEFAULT NULL;
 
+-- A pager (lora_modem_id, the TTN device ID on the modem label) serves only
+-- one waiting entry at a time.
+CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_modem
+    ON public.iot_pager_queue_entry (lora_modem_id)
+    WHERE status = 'waiting' AND lora_modem_id IS NOT NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_user
     ON public.iot_pager_queue_entry (user_id, establishment_id)
     WHERE status = 'waiting';

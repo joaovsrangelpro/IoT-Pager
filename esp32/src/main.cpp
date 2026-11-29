@@ -2,26 +2,100 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
+#include <esp_mac.h>
+#include <esp_system.h>
 #include <stdint.h>
+#include <time.h>
+
+#include "lora_modem.h"
+#include "pager_protocol.h"
+#include "tela.h"
 
 // Placa fisica: credenciais locais em include/wifi_secrets.h (fora do Git).
 // Wokwi (ambiente meta3): rede simulada aberta Wokwi-GUEST no canal 6.
+// Credenciais salvas pela pagina (NVS) tem prioridade sobre as do arquivo.
 #ifdef PAGER_PLACA_FISICA
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
 #else
-#warning "include/wifi_secrets.h ausente: o Wi-Fi nao sera conectado."
+#warning "include/wifi_secrets.h ausente: configure o Wi-Fi pelo SoftAP do pager."
 #endif
 #endif
 
+// Perifericos conforme o material de ENG4051 (sem pinos novos):
+// modem LoRaWAN Radioenge na Serial1 (RX 47, TX 48) e botao central do
+// joystick digital no GPIO5 (ativo em nivel baixo).
+constexpr int kPinLoraRx = 47;
+constexpr int kPinLoraTx = 48;
+constexpr int kPinBotaoCentral = 5;
+
+constexpr unsigned long kStaTimeoutMs = 20000;     // antes de abrir o SoftAP
+constexpr unsigned long kApGraceMs = 120000;       // AP apos conectar na rede
+constexpr unsigned long kStaLostMs = 30000;        // queda antes de reabrir AP
+constexpr unsigned long kLongPressMs = 3000;       // botao: voltar a config
+constexpr unsigned long kHeartbeatMs = 15UL * 60UL * 1000UL;
+constexpr unsigned long kStableUptimeMs = 60000;   // zera contador de falhas
+constexpr uint32_t kCrashLimit = 3;
+
+enum class DeviceMode : uint8_t {
+  WIFI_CONFIG,     // sem a rede do local: SoftAP para provisionamento
+  WIFI_CONNECTED,  // na rede do local: diagnostico e configuracao
+  LORA_OPERATION,  // Wi-Fi desligado: fila pelo LoRa no e-paper
+  ERROR,
+};
+
 WebServer server(80);
 Preferences preferences;
+LoraModem modem;
 
 String deviceName = "ESP32-01";
 uint32_t establishmentId = 1;
 bool nvsAvailable = false;
+bool configSaved = false;  // nome e estabelecimento ja gravados na NVS
 bool restartRequested = false;
 unsigned long restartRequestedAt = 0;
+
+DeviceMode mode = DeviceMode::WIFI_CONFIG;
+DeviceMode errorReturnMode = DeviceMode::WIFI_CONFIG;
+String errorTitle, errorDetail;
+unsigned long errorAt = 0;
+unsigned long errorRetryMs = 60000;
+bool loraRequested = false;
+unsigned long loraRequestedAt = 0;
+
+String wifiSsid, wifiPassword;  // rede do estabelecimento
+String apSsid, apPassword;      // SoftAP do proprio pager
+bool apActive = false;
+bool serverStarted = false;
+unsigned long staStartedAt = 0;
+unsigned long staLostAt = 0;
+unsigned long connectedAt = 0;
+
+// Ultima atualizacao da fila aceita (persistida na NVS, chave "queue").
+struct QueueState {
+  uint8_t valid;
+  uint8_t status;
+  uint16_t position;
+  uint32_t establishmentId;
+  uint32_t entryId;
+  int64_t updatedEpoch;  // 0 se o relogio nao estava sincronizado
+};
+QueueState queueState = {};
+unsigned long queueUpdatedAt = 0;  // millis() da ultima atualizacao
+bool queueUpdatedThisBoot = false;
+bool helloSent = false;
+unsigned long lastHelloAt = 0;
+
+bool botaoPressionado = false;
+unsigned long botaoDesde = 0;
+bool botaoLongoTratado = false;
+
+// Contador de reinicios por falha; sobrevive ao reset por software.
+RTC_NOINIT_ATTR uint32_t crashMagic;
+RTC_NOINIT_ATTR uint32_t crashCount;
+bool crashCountCleared = false;
+
+String serialLine;
 
 bool lerId(const String &text, uint32_t &value) {
   if (text.isEmpty()) return false;
@@ -73,6 +147,27 @@ String escaparHtml(String text) {
   return text;
 }
 
+
+const char *modeText(DeviceMode value) {
+  switch (value) {
+    case DeviceMode::WIFI_CONFIG: return "WIFI_CONFIG";
+    case DeviceMode::WIFI_CONNECTED: return "WIFI_CONNECTED";
+    case DeviceMode::LORA_OPERATION: return "LORA_OPERATION";
+    case DeviceMode::ERROR: return "ERROR";
+  }
+  return "?";
+}
+
+bool horaValida() { return time(nullptr) > 1700000000; }
+
+void salvarModo(bool lora) {
+  if (nvsAvailable) preferences.putUChar("mode", lora ? 1 : 0);
+}
+
+void salvarFila() {
+  if (nvsAvailable) preferences.putBytes("queue", &queueState, sizeof(queueState));
+}
+
 void carregarConfiguracoes() {
   nvsAvailable = preferences.begin("pager", false);
   if (!nvsAvailable) {
@@ -94,67 +189,270 @@ void carregarConfiguracoes() {
   }
   deviceName = savedName;
   establishmentId = savedId;
+  configSaved = true;
   Serial.println("Configuracoes recuperadas da NVS.");
 }
 
-void conectarWiFi() {
-  WiFi.mode(WIFI_STA);
-#ifdef PAGER_PLACA_FISICA
-#ifndef WIFI_SSID
-  Serial.println("Wi-Fi nao configurado: crie include/wifi_secrets.h a partir de "
-                 "include/wifi_secrets.example.h e grave o firmware novamente.");
-  return;
-#else
-  WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Conectando ao Wi-Fi \"");
-  Serial.print(WIFI_SSID);
-  Serial.print("\"");
+void carregarEstadoExtra() {
+  if (nvsAvailable) {
+    wifiSsid = preferences.getString("wifi_ssid", "");
+    wifiPassword = preferences.getString("wifi_pass", "");
+    apPassword = preferences.getString("ap_pass", "");
+    if (preferences.getBytesLength("queue") == sizeof(queueState)) {
+      preferences.getBytes("queue", &queueState, sizeof(queueState));
+    }
+  }
+  if (queueState.valid && queueState.establishmentId != establishmentId) {
+    queueState = {};  // fila de outro estabelecimento: descarta
+  }
+#if defined(PAGER_PLACA_FISICA) && defined(WIFI_SSID)
+  if (wifiSsid.isEmpty()) {
+    wifiSsid = WIFI_SSID;
+    wifiPassword = WIFI_PASSWORD;
+  }
 #endif
+  if (apPassword.length() != 8) {
+    // Senha do SoftAP gerada uma vez por placa e exibida no e-paper/serial.
+    char generated[9];
+    snprintf(generated, sizeof(generated), "%08lu",
+             static_cast<unsigned long>(esp_random() % 100000000UL));
+    apPassword = generated;
+    if (nvsAvailable) preferences.putString("ap_pass", apPassword);
+  }
+  uint8_t mac[6];
+  esp_efuse_mac_get_default(mac);
+  char name[20];
+  snprintf(name, sizeof(name), "Pager-%02X%02X", mac[4], mac[5]);
+  apSsid = name;
+}
+
+// ---------------------------------------------------------------- Wi-Fi
+
+void entrarErro(const String &title, const String &detail, DeviceMode retryMode);
+void tratarDownlink(const char *line);
+
+bool temRede() {
+#ifdef PAGER_PLACA_FISICA
+  return !wifiSsid.isEmpty();
+#else
+  return true;  // Wokwi-GUEST
+#endif
+}
+
+void iniciarServidor() {
+  if (serverStarted) return;
+  server.begin();
+  serverStarted = true;
+  Serial.println("HTTP na porta 80.");
+}
+
+void abrirSoftAp() {
+  if (apActive) return;
+  WiFi.mode(temRede() ? WIFI_AP_STA : WIFI_AP);
+  if (!WiFi.softAP(apSsid.c_str(), apPassword.c_str())) {
+    Serial.println("Falha ao iniciar o SoftAP.");
+    if (!temRede()) {
+      entrarErro("Falha no Wi-Fi", "SoftAP nao iniciou", DeviceMode::WIFI_CONFIG);
+    }
+    return;
+  }
+  apActive = true;
+  Serial.printf("SoftAP \"%s\" ativo. Senha: %s  Acesse: http://%s/\n",
+                apSsid.c_str(), apPassword.c_str(),
+                WiFi.softAPIP().toString().c_str());
+}
+
+void fecharSoftAp() {
+  if (!apActive) return;
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  apActive = false;
+  Serial.println("SoftAP encerrado; acesso pela rede do estabelecimento.");
+}
+
+void conectarWiFi() {
+  if (!temRede()) {
+    Serial.println("Wi-Fi do estabelecimento nao configurado; use o SoftAP.");
+    return;
+  }
+  WiFi.setAutoReconnect(true);
+  if (apActive) WiFi.mode(WIFI_AP_STA);
+#ifdef PAGER_PLACA_FISICA
+  WiFi.begin(wifiSsid.c_str(), wifiPassword.c_str());
+  Serial.printf("Conectando ao Wi-Fi \"%s\"...\n", wifiSsid.c_str());
 #else
   WiFi.begin("Wokwi-GUEST", "", 6);
-  Serial.print("Conectando ao Wi-Fi");
+  Serial.println("Conectando ao Wi-Fi...");
 #endif
-  unsigned long started = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
-    delay(250);
-    Serial.print(".");
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.println(" conectado.");
-    Serial.print("IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
+  staStartedAt = millis();
+}
+
+String redeAtual() {
 #ifdef PAGER_PLACA_FISICA
-    Serial.print(" timeout (status ");
-    Serial.print(static_cast<int>(WiFi.status()));
-    Serial.println("). Verifique SSID, senha e se a rede e 2,4 GHz; "
-                   "novas tentativas continuam em segundo plano.");
+  return wifiSsid;
 #else
-    Serial.println(" timeout. Verifique a rede simulada e o gateway.");
+  return "Wokwi-GUEST";
 #endif
+}
+
+void entrarWifi() {
+  modem.end();
+  mode = DeviceMode::WIFI_CONFIG;
+  salvarModo(false);
+  apActive = false;
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  conectarWiFi();
+  if (!temRede()) abrirSoftAp();
+  iniciarServidor();
+  // O modem tambem roda no modo Wi-Fi: mostra o DevEUI na pagina e ja
+  // conecta na rede LoRaWAN antes da troca de modo.
+  modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  Serial.printf("Modo: %s\n", modeText(mode));
+}
+
+void entrarErro(const String &title, const String &detail, DeviceMode retryMode) {
+  mode = DeviceMode::ERROR;
+  errorTitle = title;
+  errorDetail = detail;
+  errorReturnMode = retryMode;
+  errorAt = millis();
+  Serial.printf("[ERRO] %s: %s (nova tentativa em %lu s)\n", title.c_str(),
+                detail.c_str(), errorRetryMs / 1000);
+}
+
+// ---------------------------------------------------------------- LoRa
+
+void tratarDownlink(const char *line) {
+  pager::RxFrame frame;
+  if (!pager::parseRxLine(line, frame)) {
+    Serial.println("[Fila] linha RX mal formada; ignorada.");
+    return;
+  }
+  // O LoRaWAN so entrega a este modem o que foi enviado ao seu device_id;
+  // aqui validamos formato, integridade e estabelecimento.
+  pager::QueueUpdate update;
+  pager::DecodeResult result = pager::decodeQueueUpdate(
+      frame.data, frame.size, establishmentId, update);
+  if (result != pager::DecodeResult::Ok) {
+    Serial.printf("[Fila] mensagem rejeitada: %s.\n", pager::decodeResultText(result));
+    return;
+  }
+  queueState.valid = 1;
+  queueState.status = uint8_t(update.status);
+  queueState.position = update.position;
+  queueState.establishmentId = update.establishmentId;
+  queueState.entryId = update.entryId;
+  queueState.updatedEpoch = horaValida() ? int64_t(time(nullptr)) : 0;
+  queueUpdatedAt = millis();
+  queueUpdatedThisBoot = true;
+  salvarFila();
+  Serial.printf("[Fila] entrada %lu: posicao %u, %s (RSSI %d, SNR %d).\n",
+                static_cast<unsigned long>(update.entryId), update.position,
+                pager::statusText(update.status), frame.rssi, frame.snr);
+}
+
+void entrarLora() {
+  server.stop();
+  serverStarted = false;
+  WiFi.softAPdisconnect(true);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  apActive = false;
+  mode = DeviceMode::LORA_OPERATION;
+  salvarModo(true);
+  helloSent = false;
+  // Se o modem ja foi iniciado no modo Wi-Fi, mantem a sessao em andamento.
+  if (modem.phase() == LoraModem::Phase::Off ||
+      modem.phase() == LoraModem::Phase::NoModem) {
+    modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  }
+  Serial.printf("Modo: %s (Wi-Fi desligado)\n", modeText(mode));
+}
+
+void enviarPresenca(uint8_t reason) {
+  char hex[2 * pager::kHelloSize + 1];
+  pager::encodeHelloHex(establishmentId, queueState.valid ? queueState.entryId : 0,
+                        reason, hex);
+  if (modem.sendHex(pager::kUplinkPort, hex)) {
+    helloSent = true;
+    lastHelloAt = millis();
   }
 }
 
-// Em rede real o Wi-Fi pode cair ou conectar depois do timeout do setup:
-// registra cada mudanca e imprime o IP obtido.
-void acompanharWiFi() {
-  static bool conectadoAntes = WiFi.status() == WL_CONNECTED;
-  bool conectado = WiFi.status() == WL_CONNECTED;
-  if (conectado == conectadoAntes) return;
-  conectadoAntes = conectado;
-  if (conectado) {
-    Serial.print("Wi-Fi conectado. IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("Wi-Fi desconectado; tentando reconectar.");
+String textoAtualizacao() {
+  if (!queueState.valid) return "";
+  if (queueState.updatedEpoch > 0) {
+    time_t t = time_t(queueState.updatedEpoch);
+    struct tm local;
+    localtime_r(&t, &local);
+    char buffer[8];
+    strftime(buffer, sizeof(buffer), "%H:%M", &local);
+    return buffer;
+  }
+  if (!queueUpdatedThisBoot) return "antes do reinicio";
+  unsigned long minutes = (millis() - queueUpdatedAt) / 60000UL;
+  if (minutes == 0) return "agora";
+  if (minutes >= 10) minutes -= minutes % 5;  // menos redesenhos
+  return "ha " + String(minutes) + " min";
+}
+
+String textoEnlace() {
+  switch (modem.phase()) {
+    case LoraModem::Phase::Joined:
+      if (modem.lastRxAt()) return "RECEBENDO " + String(modem.lastRssi()) + " dBm";
+      return "CONECTADO";
+    case LoraModem::Phase::NoModem: return "SEM MODEM";
+    case LoraModem::Phase::JoinBackoff: return "SEM REDE";
+    default: return "CONECTANDO";
   }
 }
+
+// ---------------------------------------------------------------- Tela
+
+void atualizarTela() {
+  switch (mode) {
+    case DeviceMode::WIFI_CONFIG:
+    case DeviceMode::WIFI_CONNECTED: {
+      TelaWifi info;
+      info.device = deviceName;
+      info.establishmentId = establishmentId;
+      info.configured = configSaved;
+      bool connected = mode == DeviceMode::WIFI_CONNECTED;
+      info.softAp = !connected && apActive;
+      info.ssid = info.softAp ? apSsid : (temRede() ? redeAtual() : String("-"));
+      info.password = info.softAp ? apPassword : "";
+      info.ip = connected ? WiFi.localIP().toString()
+                          : (apActive ? WiFi.softAPIP().toString() : String("-"));
+      info.status = connected ? "CONECTADO" : (apActive ? "AGUARDANDO CONFIG" : "CONECTANDO");
+      tela::showWifi(info);
+      break;
+    }
+    case DeviceMode::LORA_OPERATION: {
+      TelaLora info;
+      info.device = deviceName;
+      info.establishmentId = establishmentId;
+      info.hasData = queueState.valid;
+      info.position = queueState.position;
+      info.status = pager::QueueStatus(queueState.status);
+      info.link = textoEnlace();
+      info.updated = textoAtualizacao();
+      tela::showLora(info);
+      break;
+    }
+    case DeviceMode::ERROR:
+      tela::showError(errorTitle, errorDetail,
+                      "Segure o botao central 3 s para configurar");
+      break;
+  }
+}
+
+// ---------------------------------------------------------------- Web
 
 void mostrarPagina() {
   String page = R"HTML(<!doctype html>
 <html lang="pt-BR">
-<head><meta charset="utf-8"><title>IoT Pager - Configurações</title></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>IoT Pager - Configurações</title></head>
 <body>
 <h1>IoT Pager - Configurações</h1>
 <form method="post" action="/config">
@@ -168,6 +466,33 @@ void mostrarPagina() {
   page += R"HTML("></label></p>
 <button type="submit">Salvar configurações</button>
 </form>
+<h2>Rede Wi-Fi do estabelecimento</h2>
+<p>Modo atual: )HTML";
+  page += modeText(mode);
+  page += mode == DeviceMode::WIFI_CONNECTED
+              ? " — conectado a " + escaparHtml(redeAtual()) + " (" + WiFi.localIP().toString() + ")"
+              : String(" — sem conexão com a rede do estabelecimento");
+  page += R"HTML(</p>
+<form method="post" action="/wifi">
+<p><label>Rede (SSID, 2,4 GHz):<br>
+<input name="ssid" maxlength="32" required value=")HTML";
+  page += escaparHtml(wifiSsid);
+  page += R"HTML("></label></p>
+<p><label>Senha (vazia para rede aberta):<br>
+<input name="password" type="password" maxlength="63"></label></p>
+<button type="submit">Salvar e conectar</button>
+</form>
+<h2>Modem LoRa</h2>
+<p>Estado: )HTML";
+  page += modem.phaseText();
+  page += "<br>DevEUI: ";
+  page += modem.hasDevEui() ? String(modem.devEui()) : String("não lido");
+  page += R"HTML(</p>
+<form method="post" action="/mode/lora">
+<button type="submit">Finalizar configuração e ativar modo LoRa</button>
+</form>
+<p>No modo LoRa o Wi-Fi é desligado. Para voltar, segure o botão central do
+joystick por 3 segundos ou envie <code>wifi</code> pela serial USB.</p>
 <p><a href="/status">Ver estado do dispositivo</a></p>
 <form method="post" action="/restart">
 <button type="submit">Reiniciar ESP32</button>
@@ -197,8 +522,13 @@ void receberConfiguracoes() {
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar configurações na NVS.");
     return;
   }
+  if (newId != establishmentId && queueState.valid) {
+    queueState = {};  // a fila salva pertence ao estabelecimento anterior
+    salvarFila();
+  }
   deviceName = newName;
   establishmentId = newId;
+  configSaved = true;
   Serial.println("Configuracoes salvas na NVS.");
   Serial.print("Dispositivo salvo: ");
   Serial.println(deviceName);
@@ -208,11 +538,66 @@ void receberConfiguracoes() {
   server.send(303, "text/plain; charset=utf-8", "Configurações salvas.");
 }
 
+void receberWifi() {
+  String ssid = server.arg("ssid");
+  String password = server.arg("password");
+  if (ssid.isEmpty() || ssid.length() > 32) {
+    server.send(400, "text/plain; charset=utf-8", "Informe um SSID de 1 a 32 bytes.");
+    return;
+  }
+  if (!password.isEmpty() && (password.length() < 8 || password.length() > 63)) {
+    server.send(400, "text/plain; charset=utf-8",
+                "A senha deve ter de 8 a 63 caracteres, ou ficar vazia para rede aberta.");
+    return;
+  }
+  bool saved = nvsAvailable && preferences.putString("wifi_ssid", ssid) == ssid.length();
+  if (saved && password.length()) {
+    saved = preferences.putString("wifi_pass", password) == password.length();
+  } else if (saved && preferences.isKey("wifi_pass")) {
+    saved = preferences.remove("wifi_pass");  // rede aberta
+  }
+  if (!saved) {
+    server.send(500, "text/plain; charset=utf-8", "Falha ao salvar a rede na NVS.");
+    return;
+  }
+  wifiSsid = ssid;
+  wifiPassword = password;
+  Serial.printf("Rede salva na NVS: \"%s\". Reconectando...\n", wifiSsid.c_str());
+  server.sendHeader("Location", "/");
+  server.send(303, "text/plain; charset=utf-8", "Rede salva. Conectando...");
+  // Mantem o SoftAP aberto para o navegador nao perder a pagina.
+  if (!apActive) abrirSoftAp();
+  mode = DeviceMode::WIFI_CONFIG;
+  WiFi.disconnect();
+  conectarWiFi();
+}
+
+void ativarLora() {
+  if (!configSaved) {
+    server.send(409, "text/plain; charset=utf-8",
+                "Salve o nome do dispositivo e o ID do estabelecimento antes de ativar o LoRa.");
+    return;
+  }
+  server.send(200, "text/plain; charset=utf-8",
+              "Modo LoRa ativado. O Wi-Fi será desligado; acompanhe a fila no e-paper.\n"
+              "Para voltar: segure o botão central por 3 s.");
+  loraRequested = true;
+  loraRequestedAt = millis();
+  Serial.println("Modo LoRa solicitado pela pagina.");
+}
+
 void mostrarStatus() {
   String status = "Wi-Fi: ";
   status += WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado";
   status += "\nDispositivo: " + deviceName;
   status += "\nEstabelecimento: " + String(establishmentId) + "\n";
+  status += "Modo: " + String(modeText(mode)) + "\n";
+  status += "Configuracao: " + String(configSaved ? "completa" : "pendente") + "\n";
+  status += "Rede: " + (temRede() ? redeAtual() : String("-")) + "\n";
+  status += "IP: " + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("-")) + "\n";
+  status += "SoftAP: " + (apActive ? apSsid + " " + WiFi.softAPIP().toString() : String("desligado")) + "\n";
+  status += "LoRa: " + String(modem.phaseText()) + "\n";
+  status += "DevEUI: " + String(modem.hasDevEui() ? modem.devEui() : "-") + "\n";
   // Permite conferir o reset real sem alterar o texto da pagina.
   server.sendHeader("X-Uptime-Ms", String(millis()));
   server.send(200, "text/plain; charset=utf-8", status);
@@ -226,43 +611,266 @@ void reiniciarDispositivo() {
   Serial.println("Reinicio por software solicitado; configuracoes NVS preservadas.");
 }
 
+// ---------------------------------------------------------------- Entrada
+
+void voltarParaConfiguracao(const char *origem) {
+  Serial.printf("Retorno a configuracao solicitado (%s).\n", origem);
+  errorRetryMs = 60000;
+  entrarWifi();
+}
+
+void lerBotao() {
+  bool pressed = digitalRead(kPinBotaoCentral) == LOW;
+  unsigned long now = millis();
+  if (pressed != botaoPressionado) {
+    botaoPressionado = pressed;
+    botaoDesde = now;
+    botaoLongoTratado = false;
+    return;
+  }
+  if (pressed && !botaoLongoTratado && now - botaoDesde >= kLongPressMs) {
+    botaoLongoTratado = true;
+    if (mode == DeviceMode::LORA_OPERATION || mode == DeviceMode::ERROR) {
+      voltarParaConfiguracao("botao central");
+    }
+  }
+}
+
+void imprimirEstado() {
+  Serial.printf("Modo: %s | Dispositivo: %s | Estabelecimento: %lu | Config: %s\n",
+                modeText(mode), deviceName.c_str(),
+                static_cast<unsigned long>(establishmentId),
+                configSaved ? "completa" : "pendente");
+  Serial.printf("Wi-Fi: %s | IP: %s | SoftAP: %s\n",
+                WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado",
+                WiFi.localIP().toString().c_str(), apActive ? apSsid.c_str() : "desligado");
+  Serial.printf("LoRa: %s | DevEUI: %s\n", modem.phaseText(),
+                modem.hasDevEui() ? modem.devEui() : "-");
+  if (queueState.valid) {
+    Serial.printf("Fila: entrada %lu, posicao %u, %s, atualizado %s\n",
+                  static_cast<unsigned long>(queueState.entryId), queueState.position,
+                  pager::statusText(pager::QueueStatus(queueState.status)),
+                  textoAtualizacao().c_str());
+  } else {
+    Serial.println("Fila: sem dados");
+  }
+}
+
+// Comandos pela Serial USB (115200): status, wifi, lora, limpar e
+// RX:<...> (injeta um downlink para teste, sem radio).
+void lerSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') {
+      if (serialLine.length() < 160) serialLine += c;
+      continue;
+    }
+    String command = serialLine;
+    serialLine = "";
+    command.trim();
+    if (command.isEmpty()) continue;
+    if (command == "status") {
+      imprimirEstado();
+    } else if (command == "wifi") {
+      voltarParaConfiguracao("serial");
+    } else if (command == "lora") {
+      if (configSaved) entrarLora();
+      else Serial.println("Configuracao pendente: salve nome e estabelecimento antes.");
+    } else if (command == "limpar") {
+      queueState = {};
+      queueUpdatedThisBoot = false;
+      salvarFila();
+      Serial.println("Dados da fila apagados da NVS.");
+    } else if (command.startsWith("RX:")) {
+      Serial.println("[Teste] linha RX injetada pela serial (simulacao, nao veio do radio).");
+      modem.injectLine(command.c_str());
+    } else {
+      Serial.println("Comandos: status | wifi | lora | limpar | RX:<hex>:<porta>:<rssi>:<snr>");
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Ciclo
+
+void processarWifi(unsigned long now) {
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (mode == DeviceMode::WIFI_CONFIG) {
+    if (connected) {
+      mode = DeviceMode::WIFI_CONNECTED;
+      connectedAt = now;
+      staLostAt = 0;
+      Serial.printf("Wi-Fi conectado. IP: %s  Acesse: http://%s/\n",
+                    WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
+      // Horario de Brasilia para "ultima atualizacao" no e-paper.
+      configTzTime("<-03>3", "pool.ntp.org", "a.ntp.br");
+    } else if (!apActive && now - staStartedAt >= kStaTimeoutMs) {
+      Serial.printf("Wi-Fi: sem conexao em %lu s (status %d). Abrindo SoftAP; "
+                    "novas tentativas continuam.\n", kStaTimeoutMs / 1000,
+                    static_cast<int>(WiFi.status()));
+      abrirSoftAp();
+    }
+    return;
+  }
+  // WIFI_CONNECTED
+  if (!connected) {
+    if (!staLostAt) {
+      staLostAt = now;
+      Serial.println("Wi-Fi desconectado; tentando reconectar.");
+    } else if (now - staLostAt >= kStaLostMs) {
+      mode = DeviceMode::WIFI_CONFIG;
+      staStartedAt = now;
+      abrirSoftAp();
+    }
+    return;
+  }
+  if (staLostAt) {
+    staLostAt = 0;
+    Serial.printf("Wi-Fi reconectado. IP: %s\n", WiFi.localIP().toString().c_str());
+  }
+  if (apActive && now - connectedAt >= kApGraceMs) fecharSoftAp();
+}
+
+void processarLora(unsigned long now) {
+  if (modem.phase() == LoraModem::Phase::NoModem) {
+    entrarErro("Modem LoRa ausente", "Sem resposta em GPIO47/48 (9600 baud)",
+               DeviceMode::LORA_OPERATION);
+    return;
+  }
+  if (modem.phase() == LoraModem::Phase::Joined) {
+    errorRetryMs = 60000;  // recuperado: reinicia a espera de erro
+    if (!helloSent) enviarPresenca(0);
+    else if (now - lastHelloAt >= kHeartbeatMs) enviarPresenca(1);
+  }
+}
+
+void processarErro(unsigned long now) {
+  if (now - errorAt < errorRetryMs) return;
+  // Nova tentativa sem reiniciar a placa; espera cresce ate 10 min.
+  errorRetryMs = min(errorRetryMs * 2, 600000UL);
+  Serial.println("[ERRO] nova tentativa de recuperacao.");
+  if (errorReturnMode == DeviceMode::LORA_OPERATION) {
+    mode = DeviceMode::LORA_OPERATION;
+    helloSent = false;
+    modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  } else {
+    entrarWifi();
+  }
+}
+
+bool falhaRepetida() {
+  esp_reset_reason_t reason = esp_reset_reason();
+  bool crash = reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+               reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+               reason == ESP_RST_BROWNOUT;
+  if (crashMagic != 0x50414745) {  // "PAGE"
+    crashMagic = 0x50414745;
+    crashCount = 0;
+  }
+  crashCount = crash ? crashCount + 1 : 0;
+  if (crash) Serial.printf("Reinicio por falha (motivo %d), %lu seguido(s).\n",
+                           static_cast<int>(reason), static_cast<unsigned long>(crashCount));
+  return crashCount >= kCrashLimit;
+}
+
+// O LED RGB da DevKitC-1 fica no GPIO48, o mesmo pino do TX do modem LoRa
+// nas aulas. Sem modem, o sinal da UART o acenderia em cores aleatorias.
+void apagarLedRgb() {
+#ifdef RGB_BUILTIN
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
   unsigned long started = millis();
   while (!Serial && millis() - started < 2000) delay(10);
   Serial.println("\nIoT Pager - servidor de configuracoes");
+  // Fuso de Brasilia desde o boot: horarios salvos na NVS aparecem certos
+  // mesmo no modo LoRa, quando nao ha NTP.
+  setenv("TZ", "<-03>3", 1);
+  tzset();
+  pinMode(kPinBotaoCentral, INPUT_PULLUP);
+  apagarLedRgb();
   carregarConfiguracoes();
+  carregarEstadoExtra();
   Serial.print("Dispositivo carregado: ");
   Serial.println(deviceName);
   Serial.print("Estabelecimento carregado: ");
   Serial.println(establishmentId);
-  conectarWiFi();
+  tela::begin();
+
   server.on("/", HTTP_GET, mostrarPagina);
   server.on("/config", HTTP_POST, receberConfiguracoes);
   server.on("/status", HTTP_GET, mostrarStatus);
   server.on("/restart", HTTP_POST, reiniciarDispositivo);
-  server.begin();
-#ifdef PAGER_PLACA_FISICA
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("HTTP na porta 80. Acesse: http://");
-    Serial.print(WiFi.localIP());
-    Serial.println("/");
-  } else {
-    Serial.println("HTTP na porta 80. O IP sera exibido quando o Wi-Fi conectar.");
+  server.on("/wifi", HTTP_POST, receberWifi);
+  server.on("/mode/lora", HTTP_POST, ativarLora);
+
+  delay(20);
+  bool forcarConfig = digitalRead(kPinBotaoCentral) == LOW;
+  bool modoLoraSalvo = nvsAvailable && preferences.getUChar("mode", 0) == 1;
+  if (falhaRepetida()) {
+    Serial.println("Falhas seguidas no boot: entrando na configuracao.");
+    forcarConfig = true;
   }
-#else
-  Serial.println("HTTP na porta 80. No Mac: http://localhost:8180");
-#endif
+  if (forcarConfig) Serial.println("Botao central/falhas: modo de configuracao forcado.");
+  if (modoLoraSalvo && !configSaved) {
+    Serial.println("Modo LoRa salvo, mas a configuracao esta incompleta.");
+  }
+  if (modoLoraSalvo && configSaved && !forcarConfig) {
+    entrarLora();
+  } else {
+    entrarWifi();
+  }
 }
 
 void loop() {
-  server.handleClient();
-  acompanharWiFi();
+  if (serverStarted) server.handleClient();
+  modem.loop();
+  lerBotao();
+  lerSerial();
+  // Modem ausente: a UART foi liberada, entao apaga o LED que ela deixou aceso.
+  static bool ledApagado = false;
+  bool semModem = modem.phase() == LoraModem::Phase::NoModem;
+  if (semModem && !ledApagado) apagarLedRgb();
+  ledApagado = semModem;
+  // Lido depois das entradas: elas podem trocar de modo e marcar instantes
+  // com millis(); um "now" anterior faria a subtracao sem sinal estourar.
+  unsigned long now = millis();
+
+  switch (mode) {
+    case DeviceMode::WIFI_CONFIG:
+    case DeviceMode::WIFI_CONNECTED:
+      processarWifi(now);
+      break;
+    case DeviceMode::LORA_OPERATION:
+      processarLora(now);
+      break;
+    case DeviceMode::ERROR:
+      processarErro(now);
+      break;
+  }
+
+  // Transicao pedida pela pagina: espera a resposta HTTP sair.
+  if (loraRequested && millis() - loraRequestedAt >= 1000) {
+    loraRequested = false;
+    entrarLora();
+  }
   // Aguarda a resposta HTTP sair antes de reiniciar o microcontrolador.
   if (restartRequested && millis() - restartRequestedAt >= 1000) {
     Serial.println("Executando ESP.restart()...");
     restartRequested = false;
     ESP.restart();
+  }
+  if (!crashCountCleared && now >= kStableUptimeMs) {
+    crashCount = 0;
+    crashCountCleared = true;
+  }
+  // Monta o conteudo 4x por segundo; a tela so redesenha se ele mudar.
+  static unsigned long lastScreenAt = 0;
+  if (now - lastScreenAt >= 250) {
+    lastScreenAt = now;
+    atualizarTela();
   }
   delay(2);
 }

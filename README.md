@@ -75,6 +75,25 @@ python app.py
 
 Acesse `http://127.0.0.1:5000` no navegador.
 
+## Pager LoRa
+
+Ao adicionar alguém à fila, o campo opcional **Pager** recebe o ID da etiqueta
+do modem LoRa (o `device_id` no TTN, ex.: `44098`), salvo em `lora_modem_id`.
+Um pager só pode estar em uma entrada aguardando por vez. Rode `python db.py`
+para criar o índice que garante isso no banco.
+
+`GET /establishments/<id>/lora/downlinks` devolve, em JSON, o downlink atual
+de cada pager do estabelecimento (tópico e corpo `down/push` do TTN). O gateway
+(Node-RED) publica essas mensagens; o ESP32 não acessa o banco. O contrato, os
+modos Wi-Fi/LoRa do firmware e o e-paper estão em
+[esp32/MODOS_WIFI_LORA.md](esp32/MODOS_WIFI_LORA.md).
+
+Testes do backend e do protocolo:
+
+```bash
+python -m unittest discover -s tests
+```
+
 ## ESP32-S3 — servidor de configurações
 
 A pasta `esp32/` contém um projeto independente do Flask, usando PlatformIO,
@@ -91,6 +110,7 @@ esp32/
 ├── diagram.json        placa ESP32-S3 com flash de 16 MB e serial USB
 ├── wokwi.toml          firmware e encaminhamento da porta HTTP
 ├── MIGRACAO_ESP32S3.md placa física: ambiente esp32s3, Wi-Fi real e testes
+├── MODOS_WIFI_LORA.md  modos Wi-Fi/AP e LoRa, e-paper e contrato LoRa
 ├── include/wifi_secrets.example.h  modelo de credenciais (copiar para wifi_secrets.h)
 └── src/main.cpp        Wi-Fi, formulário HTTP e configurações NVS
 ```

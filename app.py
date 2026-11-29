@@ -1,7 +1,8 @@
-from flask import Flask, abort, redirect, render_template, request, url_for
+from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 from psycopg.errors import UniqueViolation
 
 import db
+import lora_protocol
 
 
 app = Flask(__name__)
@@ -214,9 +215,21 @@ def register_queue_entry(establishment_id):
         success = None
         selected_user_id = None
         party_size_text = ""
+        lora_modem_text = ""
 
         if request.method == "POST":
             party_size_text = request.form.get("party_size", "").strip()
+            lora_modem_text = request.form.get("lora_modem_id", "").strip()
+            lora_modem_id = None
+            lora_modem_error = None
+
+            if lora_modem_text:
+                try:
+                    lora_modem_id = lora_protocol.normalize_modem_id(
+                        lora_modem_text
+                    )
+                except ValueError as exc:
+                    lora_modem_error = str(exc)
 
             try:
                 selected_user_id = int(request.form.get("user_id", ""))
@@ -241,6 +254,8 @@ def register_queue_entry(establishment_id):
                 error = "Selecione um usuário válido."
             elif party_size is None or party_size <= 0:
                 error = "Informe uma quantidade de pessoas maior que zero."
+            elif lora_modem_error:
+                error = lora_modem_error
             elif connection.execute(
                 """
                 SELECT id
@@ -252,6 +267,16 @@ def register_queue_entry(establishment_id):
                 (selected_user_id, establishment_id),
             ).fetchone() is not None:
                 error = "Este usuário já está aguardando nesta fila."
+            elif lora_modem_id and connection.execute(
+                """
+                SELECT id
+                FROM public.iot_pager_queue_entry
+                WHERE lora_modem_id = %s
+                  AND status = 'waiting'
+                """,
+                (lora_modem_id,),
+            ).fetchone() is not None:
+                error = "Este pager já está em uso por outra entrada aguardando."
             else:
                 try:
                     connection.execute(
@@ -259,16 +284,30 @@ def register_queue_entry(establishment_id):
                         INSERT INTO public.iot_pager_queue_entry (
                             user_id,
                             establishment_id,
-                            party_size
+                            party_size,
+                            lora_modem_id
                         )
-                        VALUES (%s, %s, %s)
+                        VALUES (%s, %s, %s, %s)
                         """,
-                        (selected_user_id, establishment_id, party_size),
+                        (
+                            selected_user_id,
+                            establishment_id,
+                            party_size,
+                            lora_modem_id,
+                        ),
                     )
                     connection.commit()
-                except UniqueViolation:
+                except UniqueViolation as exc:
                     connection.rollback()
-                    error = "Este usuário já está aguardando nesta fila."
+                    if exc.diag.constraint_name == (
+                        "iot_pager_queue_entry_one_waiting_per_modem"
+                    ):
+                        error = (
+                            "Este pager já está em uso por outra entrada "
+                            "aguardando."
+                        )
+                    else:
+                        error = "Este usuário já está aguardando nesta fila."
                 else:
                     success = (
                         f"{user[1]} entrou na fila de {establishment[1]} "
@@ -276,6 +315,7 @@ def register_queue_entry(establishment_id):
                     )
                     selected_user_id = None
                     party_size_text = ""
+                    lora_modem_text = ""
 
         return render_template(
             "new_queue_entry.html",
@@ -285,6 +325,7 @@ def register_queue_entry(establishment_id):
             success=success,
             selected_user_id=selected_user_id,
             party_size=party_size_text,
+            lora_modem_id=lora_modem_text,
         )
     finally:
         connection.close()
@@ -316,7 +357,8 @@ def view_queue(establishment_id):
                 TO_CHAR(
                     queue_entry.joined_at AT TIME ZONE 'America/Sao_Paulo',
                     'HH24:MI'
-                )
+                ),
+                queue_entry.lora_modem_id
             FROM public.iot_pager_queue_entry AS queue_entry
             JOIN public.clientes AS shared_user
               ON shared_user.id = queue_entry.user_id
@@ -541,6 +583,98 @@ def cancel_queue_entry(establishment_id, entry_id):
         )
     finally:
         connection.close()
+
+
+@app.route("/establishments/<int:establishment_id>/lora/downlinks")
+def lora_downlinks(establishment_id):
+    """Estado atual de cada pager do estabelecimento, pronto para o TTN.
+
+    Para cada pager (lora_modem_id), considera somente a entrada mais recente
+    dele, em qualquer estabelecimento; assim, um pager reaproveitado não
+    recebe o estado de um cliente anterior. O gateway (Node-RED) publica
+    cada item em ``topic`` com ``body`` após mudanças na fila. O ESP32 nunca
+    consulta o PostgreSQL.
+    """
+    connection = db.connect_db()
+
+    try:
+        establishment = connection.execute(
+            """
+            SELECT id, name
+            FROM public.iot_pager_establishment
+            WHERE id = %s
+            """,
+            (establishment_id,),
+        ).fetchone()
+
+        if establishment is None:
+            abort(404, description="Estabelecimento não encontrado.")
+
+        rows = connection.execute(
+            """
+            WITH latest AS (
+                SELECT DISTINCT ON (lora_modem_id)
+                    id, establishment_id, lora_modem_id, status
+                FROM public.iot_pager_queue_entry
+                WHERE lora_modem_id IS NOT NULL
+                ORDER BY lora_modem_id, joined_at DESC, id DESC
+            ),
+            ranked AS (
+                SELECT
+                    id,
+                    ROW_NUMBER() OVER (ORDER BY joined_at ASC, id ASC)
+                        AS position
+                FROM public.iot_pager_queue_entry
+                WHERE establishment_id = %s
+                  AND status = 'waiting'
+            )
+            SELECT
+                latest.id,
+                latest.lora_modem_id,
+                latest.status::text,
+                COALESCE(ranked.position, 0)
+            FROM latest
+            LEFT JOIN ranked ON ranked.id = latest.id
+            WHERE latest.establishment_id = %s
+            ORDER BY latest.id
+            """,
+            (establishment_id, establishment_id),
+        ).fetchall()
+    finally:
+        connection.close()
+
+    downlinks = []
+    errors = []
+
+    for entry_id, modem_id, status, position in rows:
+        try:
+            payload = lora_protocol.encode_queue_update(
+                establishment_id, entry_id, position, status
+            )
+            message = lora_protocol.ttn_downlink(modem_id, payload)
+        except ValueError as exc:
+            errors.append({"entry_id": entry_id, "error": str(exc)})
+            continue
+
+        downlinks.append(
+            {
+                "entry_id": entry_id,
+                "lora_modem_id": modem_id,
+                "status": status,
+                "position": position,
+                "payload_hex": payload.hex().upper(),
+                "topic": message["topic"],
+                "body": message["body"],
+            }
+        )
+
+    return jsonify(
+        {
+            "establishment_id": establishment_id,
+            "downlinks": downlinks,
+            "errors": errors,
+        }
+    )
 
 
 if __name__ == "__main__":
