@@ -5,11 +5,12 @@
 
 #include <Arduino.h>
 
-#include "pager_protocol.h"
+#include "pager_session.h"
 
 struct TelaWifi {
   String device;
-  uint32_t establishmentId;
+  uint64_t establishmentId;
+  String establishment;
   bool configured;
   bool softAp;        // true: ponto de acesso do pager; false: rede do local
   String ssid;
@@ -20,12 +21,16 @@ struct TelaWifi {
 
 struct TelaLora {
   String device;
-  uint32_t establishmentId;
-  bool hasData;
+  String establishment;
+  pager::Screen screen;
   uint16_t position;
-  pager::QueueStatus status;
-  String link;        // estado do modem/sinal
-  String updated;     // horario ou tempo desde a ultima atualizacao
+  uint16_t groups;
+  uint8_t waitMinutes;
+  String qrUrl;
+  String link;
+  String clock;
+  String servedAt;
+  uint8_t remainingMinutes;
 };
 
 namespace tela {

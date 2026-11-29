@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS public.iot_pager_queue_entry (
     joined_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
     lora_modem_id TEXT DEFAULT NULL,
     served_at TIMESTAMPTZ DEFAULT NULL,
+    reservation_code VARCHAR(255),
+    telegram_chat_id INTEGER,
     CONSTRAINT iot_pager_queue_entry_party_size_positive
         CHECK (party_size > 0),
     CONSTRAINT iot_pager_queue_entry_user_id_fkey
@@ -41,13 +43,9 @@ CREATE TABLE IF NOT EXISTS public.iot_pager_queue_entry (
 -- Add the columns to existing installations without changing stored rows.
 ALTER TABLE public.iot_pager_queue_entry
     ADD COLUMN IF NOT EXISTS lora_modem_id TEXT DEFAULT NULL,
-    ADD COLUMN IF NOT EXISTS served_at TIMESTAMPTZ DEFAULT NULL;
-
--- A pager (lora_modem_id, the TTN device ID on the modem label) serves only
--- one waiting entry at a time.
-CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_modem
-    ON public.iot_pager_queue_entry (lora_modem_id)
-    WHERE status = 'waiting' AND lora_modem_id IS NOT NULL;
+    ADD COLUMN IF NOT EXISTS served_at TIMESTAMPTZ DEFAULT NULL,
+    ADD COLUMN IF NOT EXISTS reservation_code VARCHAR(255),
+    ADD COLUMN IF NOT EXISTS telegram_chat_id INTEGER;
 
 CREATE UNIQUE INDEX IF NOT EXISTS iot_pager_queue_entry_one_waiting_per_user
     ON public.iot_pager_queue_entry (user_id, establishment_id)

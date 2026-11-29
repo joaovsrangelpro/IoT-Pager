@@ -9,6 +9,9 @@
 
 #include "lora_modem.h"
 #include "pager_protocol.h"
+#include "pager_pins.h"
+#include "pager_session.h"
+#include "pager_outputs.h"
 #include "tela.h"
 
 // Placa fisica: credenciais locais em include/wifi_secrets.h (fora do Git).
@@ -22,18 +25,15 @@
 #endif
 #endif
 
-// Perifericos conforme o material de ENG4051 (sem pinos novos):
-// modem LoRaWAN Radioenge na Serial1 (RX 47, TX 48) e botao central do
-// joystick digital no GPIO5 (ativo em nivel baixo).
-constexpr int kPinLoraRx = 47;
-constexpr int kPinLoraTx = 48;
-constexpr int kPinBotaoCentral = 5;
-
 constexpr unsigned long kStaTimeoutMs = 20000;     // antes de abrir o SoftAP
 constexpr unsigned long kApGraceMs = 120000;       // AP apos conectar na rede
 constexpr unsigned long kStaLostMs = 30000;        // queda antes de reabrir AP
 constexpr unsigned long kLongPressMs = 3000;       // botao: voltar a config
-constexpr unsigned long kHeartbeatMs = 15UL * 60UL * 1000UL;
+#ifndef PAGER_HEARTBEAT_MINUTES
+#define PAGER_HEARTBEAT_MINUTES 15
+#endif
+static_assert(PAGER_HEARTBEAT_MINUTES >= 5 && PAGER_HEARTBEAT_MINUTES <= 720);
+constexpr unsigned long kHeartbeatMs = PAGER_HEARTBEAT_MINUTES * 60000UL;
 constexpr unsigned long kStableUptimeMs = 60000;   // zera contador de falhas
 constexpr uint32_t kCrashLimit = 3;
 
@@ -49,7 +49,8 @@ Preferences preferences;
 LoraModem modem;
 
 String deviceName = "ESP32-01";
-uint32_t establishmentId = 1;
+String establishmentName, qrUrl;
+uint64_t establishmentId = 1;
 bool nvsAvailable = false;
 bool configSaved = false;  // nome e estabelecimento ja gravados na NVS
 bool restartRequested = false;
@@ -71,20 +72,17 @@ unsigned long staStartedAt = 0;
 unsigned long staLostAt = 0;
 unsigned long connectedAt = 0;
 
-// Ultima atualizacao da fila aceita (persistida na NVS, chave "queue").
-struct QueueState {
-  uint8_t valid;
-  uint8_t status;
-  uint16_t position;
-  uint32_t establishmentId;
-  uint32_t entryId;
-  int64_t updatedEpoch;  // 0 se o relogio nao estava sincronizado
-};
-QueueState queueState = {};
-unsigned long queueUpdatedAt = 0;  // millis() da ultima atualizacao
-bool queueUpdatedThisBoot = false;
+pager::Session queueSession;
 bool helloSent = false;
+bool joinedBefore = false;
+bool wasJoined = false;
 unsigned long lastHelloAt = 0;
+uint8_t syncAttempts = 0;
+bool diagnostics = false;
+bool diagnosticScreen = false;
+pager::Screen testScreen = pager::Screen::Connecting;
+pager::Session testSession;
+uint32_t diagnosticAt = 0;
 
 bool botaoPressionado = false;
 unsigned long botaoDesde = 0;
@@ -97,13 +95,13 @@ bool crashCountCleared = false;
 
 String serialLine;
 
-bool lerId(const String &text, uint32_t &value) {
+bool lerId(const String &text, uint64_t &value) {
   if (text.isEmpty()) return false;
-  uint32_t number = 0;
+  uint64_t number = 0;
   for (size_t i = 0; i < text.length(); i++) {
     if (text[i] < '0' || text[i] > '9') return false;
     uint32_t digit = text[i] - '0';
-    if (number > (UINT32_MAX - digit) / 10) return false;
+    if (number > (uint64_t(INT64_MAX) - digit) / 10) return false;
     number = number * 10 + digit;
   }
   if (number == 0) return false;
@@ -164,8 +162,14 @@ void salvarModo(bool lora) {
   if (nvsAvailable) preferences.putUChar("mode", lora ? 1 : 0);
 }
 
-void salvarFila() {
-  if (nvsAvailable) preferences.putBytes("queue", &queueState, sizeof(queueState));
+bool urlValida(const String &url) {
+  if (url.isEmpty()) return true;
+  if (!url.startsWith("https://") || url.length() <= 8 || url.length() > 60) return false;
+  if (!isalnum(static_cast<unsigned char>(url[8]))) return false;
+  for (size_t i = 8; i < url.length(); i++) {
+    if (url[i] < 33 || url[i] > 126 || url[i] == '@') return false;
+  }
+  return true;
 }
 
 void carregarConfiguracoes() {
@@ -180,8 +184,11 @@ void carregarConfiguracoes() {
   }
   String saved = preferences.getString("config", "");
   int separator = saved.indexOf('\n');
-  uint32_t savedId;
-  String savedName = saved.substring(separator + 1);
+  uint64_t savedId;
+  int nameEnd = saved.indexOf('\n', separator + 1);
+  int placeEnd = nameEnd < 0 ? -1 : saved.indexOf('\n', nameEnd + 1);
+  String savedName = nameEnd < 0 ? saved.substring(separator + 1)
+                                : saved.substring(separator + 1, nameEnd);
   if (separator < 1 || !lerId(saved.substring(0, separator), savedId) ||
       !nomeValido(savedName)) {
     Serial.println("Configuracao NVS invalida; usando valores padrao.");
@@ -189,6 +196,12 @@ void carregarConfiguracoes() {
   }
   deviceName = savedName;
   establishmentId = savedId;
+  if (placeEnd >= 0) {
+    String place = saved.substring(nameEnd + 1, placeEnd);
+    String url = saved.substring(placeEnd + 1);
+    if (nomeValido(place)) establishmentName = place;
+    if (urlValida(url)) qrUrl = url;
+  }
   configSaved = true;
   Serial.println("Configuracoes recuperadas da NVS.");
 }
@@ -198,12 +211,6 @@ void carregarEstadoExtra() {
     wifiSsid = preferences.getString("wifi_ssid", "");
     wifiPassword = preferences.getString("wifi_pass", "");
     apPassword = preferences.getString("ap_pass", "");
-    if (preferences.getBytesLength("queue") == sizeof(queueState)) {
-      preferences.getBytes("queue", &queueState, sizeof(queueState));
-    }
-  }
-  if (queueState.valid && queueState.establishmentId != establishmentId) {
-    queueState = {};  // fila de outro estabelecimento: descarta
   }
 #if defined(PAGER_PLACA_FISICA) && defined(WIFI_SSID)
   if (wifiSsid.isEmpty()) {
@@ -296,6 +303,10 @@ String redeAtual() {
 }
 
 void entrarWifi() {
+  outputs::set(outputs::Mode::Off);
+  diagnosticScreen = false;
+  diagnostics = false;
+  queueSession = {};
   modem.end();
   mode = DeviceMode::WIFI_CONFIG;
   salvarModo(false);
@@ -312,6 +323,8 @@ void entrarWifi() {
 }
 
 void entrarErro(const String &title, const String &detail, DeviceMode retryMode) {
+  outputs::set(outputs::Mode::Off);
+  queueSession.disconnect();
   mode = DeviceMode::ERROR;
   errorTitle = title;
   errorDetail = detail;
@@ -323,36 +336,52 @@ void entrarErro(const String &title, const String &detail, DeviceMode retryMode)
 
 // ---------------------------------------------------------------- LoRa
 
-void tratarDownlink(const char *line) {
+bool lerSnapshot(const char *line, pager::Snapshot &snapshot) {
   pager::RxFrame frame;
   if (!pager::parseRxLine(line, frame)) {
-    Serial.println("[Fila] linha RX mal formada; ignorada.");
-    return;
+    Serial.println("[Fila] linha RX mal formada.");
+    return false;
   }
-  // O LoRaWAN so entrega a este modem o que foi enviado ao seu device_id;
-  // aqui validamos formato, integridade e estabelecimento.
-  pager::QueueUpdate update;
-  pager::DecodeResult result = pager::decodeQueueUpdate(
-      frame.data, frame.size, establishmentId, update);
+  auto result = pager::decodeSnapshot(frame, establishmentId, snapshot);
   if (result != pager::DecodeResult::Ok) {
     Serial.printf("[Fila] mensagem rejeitada: %s.\n", pager::decodeResultText(result));
+  }
+  return result == pager::DecodeResult::Ok;
+}
+
+void atualizarSaidas(unsigned long now) {
+  if (mode != DeviceMode::LORA_OPERATION) return;
+  using outputs::Mode;
+  if (modem.phase() != LoraModem::Phase::Joined) outputs::set(Mode::Off);
+  else if (queueSession.screen(now) == pager::Screen::Called) {
+    outputs::set(Mode::Called, queueSession.alertRemaining(now));
+  } else if (queueSession.screen(now) == pager::Screen::Waiting) {
+    outputs::set(Mode::Waiting, 5000);
+  } else outputs::set(Mode::Off);
+}
+
+void tratarDownlink(const char *line) {
+  if (mode != DeviceMode::LORA_OPERATION || modem.phase() != LoraModem::Phase::Joined) return;
+  pager::Snapshot snapshot;
+  if (!lerSnapshot(line, snapshot)) return;
+  unsigned long now = millis();
+  if (!queueSession.accept(snapshot, now, horaValida() ? uint32_t(time(nullptr)) : 0)) {
+    Serial.println("[Fila] mensagem fora da sessão, duplicada ou antiga.");
     return;
   }
-  queueState.valid = 1;
-  queueState.status = uint8_t(update.status);
-  queueState.position = update.position;
-  queueState.establishmentId = update.establishmentId;
-  queueState.entryId = update.entryId;
-  queueState.updatedEpoch = horaValida() ? int64_t(time(nullptr)) : 0;
-  queueUpdatedAt = millis();
-  queueUpdatedThisBoot = true;
-  salvarFila();
-  Serial.printf("[Fila] entrada %lu: posicao %u, %s (RSSI %d, SNR %d).\n",
-                static_cast<unsigned long>(update.entryId), update.position,
-                pager::statusText(update.status), frame.rssi, frame.snr);
+  syncAttempts = 0;
+  atualizarSaidas(now);
+  Serial.printf("[Fila] entrada %llu: posição %u, %s.\n",
+                static_cast<unsigned long long>(snapshot.entryId), snapshot.position,
+                pager::statusText(snapshot.status));
 }
 
 void entrarLora() {
+  outputs::set(outputs::Mode::Off);
+  diagnostics = diagnosticScreen = false;
+  queueSession = {};
+  wasJoined = joinedBefore = false;
+  syncAttempts = 0;
   server.stop();
   serverStarted = false;
   WiFi.softAPdisconnect(true);
@@ -371,30 +400,46 @@ void entrarLora() {
 }
 
 void enviarPresenca(uint8_t reason) {
-  char hex[2 * pager::kHelloSize + 1];
-  pager::encodeHelloHex(establishmentId, queueState.valid ? queueState.entryId : 0,
-                        reason, hex);
+  uint32_t nonce = esp_random();
+  if (nonce == 0) nonce = 1;
+  char hex[2 * pager::kPresenceSize + 1];
+  pager::encodePresenceHex(establishmentId, nonce, reason, hex);
   if (modem.sendHex(pager::kUplinkPort, hex)) {
     helloSent = true;
     lastHelloAt = millis();
+    queueSession.challenge(nonce, lastHelloAt);
+    if (syncAttempts < 3) ++syncAttempts;
   }
 }
 
-String textoAtualizacao() {
-  if (!queueState.valid) return "";
-  if (queueState.updatedEpoch > 0) {
-    time_t t = time_t(queueState.updatedEpoch);
-    struct tm local;
-    localtime_r(&t, &local);
-    char buffer[8];
-    strftime(buffer, sizeof(buffer), "%H:%M", &local);
-    return buffer;
-  }
-  if (!queueUpdatedThisBoot) return "antes do reinicio";
-  unsigned long minutes = (millis() - queueUpdatedAt) / 60000UL;
-  if (minutes == 0) return "agora";
-  if (minutes >= 10) minutes -= minutes % 5;  // menos redesenhos
-  return "ha " + String(minutes) + " min";
+String horario(uint32_t epoch) {
+  if (!epoch) return "--:--";
+  time_t t = epoch;
+  struct tm local;
+  localtime_r(&t, &local);
+  char buffer[8];
+  strftime(buffer, sizeof(buffer), "%H:%M", &local);
+  return buffer;
+}
+
+String textoEnlace();
+
+TelaLora dadosTela(const pager::Session &session, pager::Screen screen, unsigned long now) {
+  const auto &snapshot = session.latest();
+  TelaLora info;
+  info.device = deviceName;
+  info.establishment = establishmentName.length() ? establishmentName : "Estab. " + String(establishmentId);
+  info.screen = screen;
+  info.position = snapshot.position;
+  info.groups = snapshot.groups;
+  info.waitMinutes = snapshot.serverEpoch ? snapshot.waitMinutes : pager::kUnknownWait;
+  info.qrUrl = qrUrl;
+  info.link = textoEnlace();
+  info.clock = horario(session.clock(now) ? session.clock(now) :
+                       (horaValida() ? uint32_t(time(nullptr)) : 0));
+  info.servedAt = horario(snapshot.serverEpoch - snapshot.servedAge);
+  info.remainingMinutes = (session.alertRemaining(now) + 59999) / 60000;
+  return info;
 }
 
 String textoEnlace() {
@@ -411,12 +456,27 @@ String textoEnlace() {
 // ---------------------------------------------------------------- Tela
 
 void atualizarTela() {
+  unsigned long now = millis();
+  if (diagnosticScreen) {
+    auto info = dadosTela(testSession, testScreen, now);
+    info.link = "DIAGNÓSTICO";
+    if (!testSession.latest().serverEpoch) {
+      info.position = 2;
+      info.groups = 6;
+      info.waitMinutes = 8;
+      info.servedAt = "12:00";
+      info.remainingMinutes = 4;
+    }
+    tela::showLora(info);
+    return;
+  }
   switch (mode) {
     case DeviceMode::WIFI_CONFIG:
     case DeviceMode::WIFI_CONNECTED: {
       TelaWifi info;
       info.device = deviceName;
       info.establishmentId = establishmentId;
+      info.establishment = establishmentName;
       info.configured = configSaved;
       bool connected = mode == DeviceMode::WIFI_CONNECTED;
       info.softAp = !connected && apActive;
@@ -428,18 +488,9 @@ void atualizarTela() {
       tela::showWifi(info);
       break;
     }
-    case DeviceMode::LORA_OPERATION: {
-      TelaLora info;
-      info.device = deviceName;
-      info.establishmentId = establishmentId;
-      info.hasData = queueState.valid;
-      info.position = queueState.position;
-      info.status = pager::QueueStatus(queueState.status);
-      info.link = textoEnlace();
-      info.updated = textoAtualizacao();
-      tela::showLora(info);
+    case DeviceMode::LORA_OPERATION:
+      tela::showLora(dadosTela(queueSession, queueSession.screen(now), now));
       break;
-    }
     case DeviceMode::ERROR:
       tela::showError(errorTitle, errorDetail,
                       "Segure o botao central 3 s para configurar");
@@ -461,8 +512,16 @@ void mostrarPagina() {
   page += escaparHtml(deviceName);
   page += R"HTML("></label></p>
 <p><label>ID do estabelecimento:<br>
-<input name="establishment_id" type="number" min="1" max="4294967295" step="1" required value=")HTML";
+<input name="establishment_id" inputmode="numeric" pattern="[0-9]{1,19}" maxlength="19" required value=")HTML";
   page += String(establishmentId);
+  page += R"HTML("></label></p>
+<p><label>Nome do estabelecimento (opcional):<br>
+<input name="establishment_name" maxlength="32" value=")HTML";
+  page += escaparHtml(establishmentName);
+  page += R"HTML("></label></p>
+<p><label>Link oficial para QR Code (HTTPS, opcional):<br>
+<input name="qr_url" type="url" maxlength="60" value=")HTML";
+  page += escaparHtml(qrUrl);
   page += R"HTML("></label></p>
 <button type="submit">Salvar configurações</button>
 </form>
@@ -509,25 +568,31 @@ void receberConfiguracoes() {
                 "Informe um nome de 1 a 32 caracteres, sem caracteres de controle.");
     return;
   }
-  uint32_t newId;
+  uint64_t newId;
   if (!lerId(server.arg("establishment_id"), newId)) {
     server.send(400, "text/plain; charset=utf-8",
-                "Informe um ID inteiro entre 1 e 4294967295, usando somente dígitos.");
+                "Informe um ID inteiro entre 1 e 9223372036854775807, usando somente dígitos.");
     return;
   }
-  // Uma chave guarda os dois campos juntos, evitando uma gravacao pela metade.
-  String saved = String(newId) + "\n" + newName;
+  String newPlace = server.arg("establishment_name");
+  String newUrl = server.arg("qr_url");
+  newPlace.trim();
+  newUrl.trim();
+  if ((!newPlace.isEmpty() && !nomeValido(newPlace)) || !urlValida(newUrl)) {
+    server.send(400, "text/plain; charset=utf-8", "Informe um nome válido e um link HTTPS de até 60 bytes.");
+    return;
+  }
+  String saved = String(newId) + "\n" + newName + "\n" + newPlace + "\n" + newUrl;
   if (!nvsAvailable || preferences.putString("config", saved) != saved.length()) {
     Serial.println("Falha ao salvar configuracoes na NVS.");
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar configurações na NVS.");
     return;
   }
-  if (newId != establishmentId && queueState.valid) {
-    queueState = {};  // a fila salva pertence ao estabelecimento anterior
-    salvarFila();
-  }
+  if (newId != establishmentId) queueSession = {};
   deviceName = newName;
   establishmentId = newId;
+  establishmentName = newPlace;
+  qrUrl = newUrl;
   configSaved = true;
   Serial.println("Configuracoes salvas na NVS.");
   Serial.print("Dispositivo salvo: ");
@@ -637,27 +702,66 @@ void lerBotao() {
 }
 
 void imprimirEstado() {
-  Serial.printf("Modo: %s | Dispositivo: %s | Estabelecimento: %lu | Config: %s\n",
+  Serial.printf("Modo: %s | Dispositivo: %s | Estabelecimento: %llu | Config: %s\n",
                 modeText(mode), deviceName.c_str(),
-                static_cast<unsigned long>(establishmentId),
+                static_cast<unsigned long long>(establishmentId),
                 configSaved ? "completa" : "pendente");
   Serial.printf("Wi-Fi: %s | IP: %s | SoftAP: %s\n",
                 WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado",
                 WiFi.localIP().toString().c_str(), apActive ? apSsid.c_str() : "desligado");
   Serial.printf("LoRa: %s | DevEUI: %s\n", modem.phaseText(),
                 modem.hasDevEui() ? modem.devEui() : "-");
-  if (queueState.valid) {
-    Serial.printf("Fila: entrada %lu, posicao %u, %s, atualizado %s\n",
-                  static_cast<unsigned long>(queueState.entryId), queueState.position,
-                  pager::statusText(pager::QueueStatus(queueState.status)),
-                  textoAtualizacao().c_str());
-  } else {
-    Serial.println("Fila: sem dados");
-  }
+  const auto &snapshot = queueSession.latest();
+  if (snapshot.serverEpoch) {
+    Serial.printf("Fila: entrada %llu, posição %u, %s\n",
+                  static_cast<unsigned long long>(snapshot.entryId), snapshot.position,
+                  pager::statusText(snapshot.status));
+  } else Serial.println("Fila: sem dados");
 }
 
-// Comandos pela Serial USB (115200): status, wifi, lora, limpar e
-// RX:<...> (injeta um downlink para teste, sem radio).
+void testeSerial(const String &command) {
+  if (command == "diag on" && digitalRead(kPinBotaoCentral) == LOW &&
+      (mode == DeviceMode::WIFI_CONFIG || mode == DeviceMode::WIFI_CONNECTED)) {
+    diagnostics = true;
+    diagnosticAt = millis();
+    Serial.println("[Diag] habilitado por 120 s. Comandos: display, botao, motor, led, uart, sync, RX:<...>, tela 0..5.");
+    return;
+  }
+  if (!diagnostics) {
+    Serial.println("[Diag] na configuração, mantenha o botão central pressionado e envie diag on.");
+    return;
+  }
+  if (command == "diag off") {
+    diagnostics = diagnosticScreen = false;
+    outputs::set(outputs::Mode::Off);
+  } else if (command == "diag display") {
+    tela::showError("Teste do display", "Confira texto e contraste", " Diagnóstico");
+    Serial.printf("[Diag] BUSY observado: %s\n", tela::present() ? "sim" : "não");
+  } else if (command == "diag botao") {
+    Serial.printf("[Diag] botão: %s\n", digitalRead(kPinBotaoCentral) == LOW ? "pressionado" : "solto");
+  } else if (command == "diag motor") outputs::set(outputs::Mode::MotorTest, 1000);
+  else if (command == "diag led") outputs::set(outputs::Mode::LedTest, 1000);
+  else if (command == "diag uart") modem.begin(Serial1, kPinLoraRx, kPinLoraTx, tratarDownlink);
+  else if (command == "diag sync") {
+    testSession = {};
+    testSession.challenge(1, millis());
+    Serial.printf("[Diag] nonce 1, epoch atual %lu; janela 45 s para RX.\n",
+                  static_cast<unsigned long>(time(nullptr)));
+  } else if (command.startsWith("RX:")) {
+    pager::Snapshot snapshot;
+    if (lerSnapshot(command.c_str(), snapshot) && testSession.accept(snapshot, millis())) {
+      testScreen = testSession.screen(millis());
+      diagnosticScreen = true;
+      Serial.println("[Diag] snapshot aceito; saídas operacionais desativadas.");
+    } else Serial.println("[Diag] snapshot rejeitado.");
+  } else if (command.startsWith("diag tela ") && command.length() == 11 &&
+             command[10] >= '0' && command[10] <= '5') {
+    testSession = {};
+    testScreen = pager::Screen(command[10] - '0');
+    diagnosticScreen = true;
+  } else Serial.println("[Diag] comando desconhecido.");
+}
+
 void lerSerial() {
   while (Serial.available()) {
     char c = Serial.read();
@@ -669,24 +773,17 @@ void lerSerial() {
     serialLine = "";
     command.trim();
     if (command.isEmpty()) continue;
-    if (command == "status") {
-      imprimirEstado();
-    } else if (command == "wifi") {
-      voltarParaConfiguracao("serial");
-    } else if (command == "lora") {
+    if (command == "status") imprimirEstado();
+    else if (command == "wifi") voltarParaConfiguracao("serial");
+    else if (command == "lora") {
       if (configSaved) entrarLora();
-      else Serial.println("Configuracao pendente: salve nome e estabelecimento antes.");
-    } else if (command == "limpar") {
-      queueState = {};
-      queueUpdatedThisBoot = false;
-      salvarFila();
-      Serial.println("Dados da fila apagados da NVS.");
-    } else if (command.startsWith("RX:")) {
-      Serial.println("[Teste] linha RX injetada pela serial (simulacao, nao veio do radio).");
-      modem.injectLine(command.c_str());
-    } else {
-      Serial.println("Comandos: status | wifi | lora | limpar | RX:<hex>:<porta>:<rssi>:<snr>");
-    }
+      else Serial.println("Configuração pendente: salve nome e estabelecimento antes.");
+    } else if (command == "limpar" && mode != DeviceMode::LORA_OPERATION) {
+      queueSession = {};
+      if (nvsAvailable && preferences.isKey("queue")) preferences.remove("queue");
+      Serial.println("Cache antigo da fila removido.");
+    } else if (command.startsWith("diag ") || command.startsWith("RX:")) testeSerial(command);
+    else Serial.println("Comandos: status | wifi | lora | diag on");
   }
 }
 
@@ -736,11 +833,29 @@ void processarLora(unsigned long now) {
                DeviceMode::LORA_OPERATION);
     return;
   }
-  if (modem.phase() == LoraModem::Phase::Joined) {
-    errorRetryMs = 60000;  // recuperado: reinicia a espera de erro
-    if (!helloSent) enviarPresenca(0);
-    else if (now - lastHelloAt >= kHeartbeatMs) enviarPresenca(1);
+  if (modem.phase() != LoraModem::Phase::Joined) {
+    if (wasJoined) {
+      wasJoined = false;
+      helloSent = false;
+      syncAttempts = 0;
+      queueSession.disconnect();
+    }
+    atualizarSaidas(now);
+    return;
   }
+  errorRetryMs = 60000;
+  if (!helloSent) {
+    enviarPresenca(joinedBefore ? 2 : 0);
+    if (helloSent) joinedBefore = true;
+  } else if (!queueSession.synchronized() && syncAttempts < 3 &&
+             now - lastHelloAt >= (syncAttempts == 1 ? 60000UL : 120000UL)) {
+    enviarPresenca(2);
+  } else if (now - lastHelloAt >= kHeartbeatMs) {
+    syncAttempts = 0;
+    enviarPresenca(1);
+  }
+  wasJoined = true;
+  atualizarSaidas(millis());
 }
 
 void processarErro(unsigned long now) {
@@ -772,15 +887,9 @@ bool falhaRepetida() {
   return crashCount >= kCrashLimit;
 }
 
-// O LED RGB da DevKitC-1 fica no GPIO48, o mesmo pino do TX do modem LoRa
-// nas aulas. Sem modem, o sinal da UART o acenderia em cores aleatorias.
-void apagarLedRgb() {
-#ifdef RGB_BUILTIN
-  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
-#endif
-}
-
 void setup() {
+  pinMode(kPinMotor, OUTPUT);
+  digitalWrite(kPinMotor, LOW);
   Serial.begin(115200);
   unsigned long started = millis();
   while (!Serial && millis() - started < 2000) delay(10);
@@ -790,7 +899,7 @@ void setup() {
   setenv("TZ", "<-03>3", 1);
   tzset();
   pinMode(kPinBotaoCentral, INPUT_PULLUP);
-  apagarLedRgb();
+  outputs::begin();
   carregarConfiguracoes();
   carregarEstadoExtra();
   Serial.print("Dispositivo carregado: ");
@@ -829,11 +938,6 @@ void loop() {
   modem.loop();
   lerBotao();
   lerSerial();
-  // Modem ausente: a UART foi liberada, entao apaga o LED que ela deixou aceso.
-  static bool ledApagado = false;
-  bool semModem = modem.phase() == LoraModem::Phase::NoModem;
-  if (semModem && !ledApagado) apagarLedRgb();
-  ledApagado = semModem;
   // Lido depois das entradas: elas podem trocar de modo e marcar instantes
   // com millis(); um "now" anterior faria a subtracao sem sinal estourar.
   unsigned long now = millis();
@@ -860,11 +964,16 @@ void loop() {
   if (restartRequested && millis() - restartRequestedAt >= 1000) {
     Serial.println("Executando ESP.restart()...");
     restartRequested = false;
+    outputs::set(outputs::Mode::Off);
     ESP.restart();
   }
   if (!crashCountCleared && now >= kStableUptimeMs) {
     crashCount = 0;
     crashCountCleared = true;
+  }
+  if (diagnostics && now - diagnosticAt >= 120000) {
+    diagnostics = diagnosticScreen = false;
+    outputs::set(outputs::Mode::Off);
   }
   // Monta o conteudo 4x por segundo; a tela so redesenha se ele mudar.
   static unsigned long lastScreenAt = 0;

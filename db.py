@@ -33,6 +33,7 @@ def connect_db():
         user=os.environ["DB_USER"],
         password=os.environ["DB_PASSWORD"],
         sslmode="require",
+        connect_timeout=5,
     )
 
 

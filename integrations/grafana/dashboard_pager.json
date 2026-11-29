@@ -1,0 +1,186 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PAGER_POSTGRES",
+      "label": "PostgreSQL do projeto",
+      "type": "datasource",
+      "pluginId": "grafana-postgresql-datasource",
+      "pluginName": "PostgreSQL"
+    }
+  ],
+  "id": null,
+  "uid": "eng4051-pager-a3",
+  "title": "ENG4051 · IoT Pager",
+  "tags": [
+    "ENG4051",
+    "pager"
+  ],
+  "timezone": "America/Sao_Paulo",
+  "schemaVersion": 39,
+  "version": 1,
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "refresh": "",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "restaurante",
+        "type": "query",
+        "label": "Estabelecimento",
+        "datasource": {
+          "type": "grafana-postgresql-datasource",
+          "uid": "${DS_PAGER_POSTGRES}"
+        },
+        "query": "SELECT name AS __text, id::text AS __value FROM public.iot_pager_establishment ORDER BY name, id;",
+        "definition": "SELECT name AS __text, id::text AS __value FROM public.iot_pager_establishment ORDER BY name, id;",
+        "refresh": 1,
+        "multi": false,
+        "includeAll": false,
+        "allowCustomValue": false,
+        "options": [],
+        "current": {}
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_PAGER_POSTGRES}"
+      },
+      "title": "Fila (mínimo histórico) — ${restaurante:text}",
+      "description": "Conta grupos e soma pessoas. O histórico é um limite inferior: cancelamentos sem horário e atendimentos sem served_at ficam de fora.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_PAGER_POSTGRES}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "WITH bounds AS (\n    SELECT $__timeFrom()::timestamptz AS start_at,\n           LEAST($__timeTo()::timestamptz, now()) AS end_at\n), samples AS (\n    SELECT sample AS time\n    FROM bounds, LATERAL generate_series(start_at, end_at, GREATEST(300000, ${__interval_ms}) * interval '1 millisecond') AS sample\n    UNION\n    SELECT end_at FROM bounds WHERE end_at >= start_at\n), queue_history AS (\n    SELECT joined_at, served_at, status, party_size\n    FROM public.iot_pager_queue_entry\n    WHERE establishment_id = NULLIF(${restaurante:sqlstring}, '')::bigint\n      AND joined_at <= (SELECT end_at FROM bounds)\n      AND (status = 'waiting' OR (status = 'served' AND served_at > (SELECT start_at FROM bounds)))\n)\nSELECT samples.time, COUNT(q.joined_at) AS \"Grupos\",\n       COALESCE(SUM(q.party_size), 0) AS \"Pessoas\"\nFROM samples\nLEFT JOIN queue_history AS q\n  ON q.joined_at <= samples.time AND (q.status = 'waiting' OR q.served_at > samples.time)\nGROUP BY samples.time\nORDER BY samples.time;",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_PAGER_POSTGRES}"
+      },
+      "title": "Tempo médio de espera — ${restaurante:text}",
+      "description": "Minutos entre entrada e chamada. Inclui somente atendimentos com timestamps válidos. Lacunas indicam ausência de atendimentos.",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "m",
+          "min": 0,
+          "custom": {
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_PAGER_POSTGRES}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "WITH bounds AS (\n    SELECT $__timeFrom()::timestamptz AS start_at,\n           LEAST($__timeTo()::timestamptz, now()) AS end_at,\n           GREATEST(1800000, ${__interval_ms}) / 1000.0 AS seconds\n), samples AS (\n    SELECT bucket AS time\n    FROM bounds, LATERAL generate_series(\n        to_timestamp((FLOOR(EXTRACT(EPOCH FROM start_at) / seconds) * seconds)::double precision),\n        end_at, seconds * interval '1 second'\n    ) AS bucket\n    WHERE end_at >= start_at\n), averages AS (\n    SELECT to_timestamp((FLOOR(EXTRACT(EPOCH FROM served_at) / seconds) * seconds)::double precision) AS time,\n           AVG(EXTRACT(EPOCH FROM (served_at - joined_at)) / 60) AS wait_minutes\n    FROM public.iot_pager_queue_entry, bounds\n    WHERE status = 'served' AND served_at IS NOT NULL AND served_at >= joined_at\n      AND establishment_id = NULLIF(${restaurante:sqlstring}, '')::bigint\n      AND $__timeFilter(served_at)\n    GROUP BY 1\n)\nSELECT samples.time, averages.wait_minutes AS \"Espera média\"\nFROM samples LEFT JOIN averages USING (time)\nORDER BY samples.time;",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "barchart",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_PAGER_POSTGRES}"
+      },
+      "title": "Tamanho dos grupos registrados — ${restaurante:text}",
+      "description": "Distribuição pelo tamanho do grupo no período de entrada. Inclui cancelamentos para representar demanda registrada.",
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "custom": {}
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "${DS_PAGER_POSTGRES}"
+          },
+          "editorMode": "code",
+          "rawQuery": true,
+          "rawSql": "SELECT party_size::text AS \"Pessoas no grupo\", COUNT(*) AS \"Grupos\"\nFROM public.iot_pager_queue_entry\nWHERE establishment_id = NULLIF(${restaurante:sqlstring}, '')::bigint\n  AND $__timeFilter(joined_at)\nGROUP BY party_size\nORDER BY party_size;",
+          "format": "table"
+        }
+      ]
+    }
+  ]
+}

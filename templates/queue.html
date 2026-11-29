@@ -19,6 +19,7 @@
       {% endif %}
 
       {% if entries %}
+        <p>{{ entries|length }} grupo(s) · {{ entries|sum(attribute=2) }} pessoa(s)</p>
         <ul class="queue-list">
           {% for entry in entries %}
             <li>

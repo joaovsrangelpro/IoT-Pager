@@ -133,8 +133,12 @@ void LoraModem::handleTimeout() {
       joinFailures_++;
       enter(Phase::JoinBackoff);
       break;
+    case Phase::Joined:
+      // Uma UART sem resposta invalida o enlace até nova detecção.
+      restart();
+      break;
     default:
-      break;  // timeout de uplink: segue em Joined
+      break;
   }
 }
 

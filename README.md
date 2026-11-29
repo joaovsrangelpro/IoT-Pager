@@ -1,6 +1,6 @@
 # IoT Pager
 
-Sistema web para controle de filas em restaurantes e estandes.
+Sistema ENG4051 para filas em restaurantes e estandes, com pager LoRaWAN e monitoramento Grafana.
 
 ## Tecnologias
 
@@ -35,84 +35,42 @@ Instale as dependências:
 pip install -r requirements.txt
 ```
 
-## Configuração do PostgreSQL
+## Execução e arquitetura
 
-Configure as variáveis de ambiente antes de iniciar a aplicação:
+Carregue as variáveis descritas em [DEPLOYMENT.md](DEPLOYMENT.md) e rode
+`flask --app app run`. A interface local fica em `http://127.0.0.1:5000`.
+O PostgreSQL oficial já está provisionado. A aplicação consulta
+`public.clientes`, preserva os campos de reserva e Telegram e atualiza a fila.
+O schema local serve para bancos isolados de desenvolvimento.
 
-```bash
-export DB_HOST=postgresql.janks.dev.br
-export DB_PORT=5432
-export DB_NAME=projeto
-export DB_USER=iot
-export DB_PASSWORD='sua-senha'
-```
+O campo **Pager** recebe o `device_id` do TTN, como na etiqueta do modem.
+O Flask calcula a fila em uma leitura e devolve payloads binários v2.
+O Node-RED encaminha MQTT entre Flask e TTN. O ESP32 recebe LoRaWAN
+em classe C e controla display, LED e vibração. O Grafana consulta o PostgreSQL.
 
-A conexão utiliza SSL obrigatório. A senha não deve ser adicionada ao
-repositório.
-
-Inicialize as tabelas do IoT Pager:
-
-```bash
-python db.py
-```
-
-Esse comando cria somente as tabelas `iot_pager_establishment` e
-`iot_pager_queue_entry`. Os usuários são consultados da tabela compartilhada
-`public.clientes`. Cada entrada se relaciona com `clientes.id` por `user_id`.
-O formulário mostra nome e CPF, mas envia o ID. A aplicação não altera clientes.
-
-O status da fila utiliza o ENUM PostgreSQL `public.iot_pager_queue_status`, com
-os valores `waiting`, `served` e `cancelled`. A inicialização pode ser repetida
-sem apagar registros existentes.
-
-## Execução
-
-Inicie a aplicação:
-
-```bash
-python app.py
-```
-
-Acesse `http://127.0.0.1:5000` no navegador.
-
-## Pager LoRa
-
-Ao adicionar alguém à fila, o campo opcional **Pager** recebe o ID da etiqueta
-do modem LoRa (o `device_id` no TTN, ex.: `44098`), salvo em `lora_modem_id`.
-Um pager só pode estar em uma entrada aguardando por vez. Rode `python db.py`
-para criar o índice que garante isso no banco.
-
-`GET /establishments/<id>/lora/downlinks` devolve, em JSON, o downlink atual
-de cada pager do estabelecimento (tópico e corpo `down/push` do TTN). O gateway
-(Node-RED) publica essas mensagens; o ESP32 não acessa o banco. O contrato, os
-modos Wi-Fi/LoRa do firmware e o e-paper estão em
-[esp32/MODOS_WIFI_LORA.md](esp32/MODOS_WIFI_LORA.md).
-
-Testes do backend e do protocolo:
-
-```bash
-python -m unittest discover -s tests
-```
+- [DEPLOYMENT.md](DEPLOYMENT.md) contém configuração Flask, Node-RED, MQTT, TTN e Grafana.
+- [PROTOCOL.md](PROTOCOL.md) documenta a porta 10, os formatos binários e a migração v1.
+- [HARDWARE_ACCEPTANCE.md](HARDWARE_ACCEPTANCE.md) contém GPIO, diagnóstico e testes físicos.
+- [INTEGRATION_REPORT.md](INTEGRATION_REPORT.md) registra auditoria, testes e pendências.
 
 ## ESP32-S3 — servidor de configurações
 
 A pasta `esp32/` contém um projeto independente do Flask, usando PlatformIO,
 Arduino e Wokwi. O `platformio.ini` original das aulas está preservado na raiz.
 O ambiente `meta3` mantém a plataforma pioarduino `55.03.30-2`, ESP32-S3,
-compilação release, USB CDC e flash de 16 MB. O filtro compila apenas `src/main.cpp`.
-Não depende de bibliotecas Arduino instaladas fora do projeto.
+compilação release, USB CDC e flash de 16 MB. O filtro compila os módulos na pasta `src/`. As versões das bibliotecas ficam no PlatformIO.
 
 ```text
 esp32/
 ├── platformio.ini       configuração de compilação
 ├── partitions.csv      tabela oficial Arduino-ESP32 para 16 MB
 ├── merge_firmware.py   combina bootloader, partições e aplicação
-├── diagram.json        placa ESP32-S3 com flash de 16 MB e serial USB
+├── diagram.json        ESP32-S3 e simulação do botão e dos sinais de alerta
 ├── wokwi.toml          firmware e encaminhamento da porta HTTP
 ├── MIGRACAO_ESP32S3.md placa física: ambiente esp32s3, Wi-Fi real e testes
 ├── MODOS_WIFI_LORA.md  modos Wi-Fi/AP e LoRa, e-paper e contrato LoRa
 ├── include/wifi_secrets.example.h  modelo de credenciais (copiar para wifi_secrets.h)
-└── src/main.cpp        Wi-Fi, formulário HTTP e configurações NVS
+└── src/main.cpp        máquina de estados, HTTP e integração dos módulos
 ```
 
 Para gravar na placa física, use o ambiente padrão `esp32s3` (`pio run -e esp32s3 -t upload`)
@@ -143,14 +101,14 @@ Rotas do dispositivo:
 
 - `GET /`: formulário com os valores atuais.
 - `POST /config`: recebe `device_name` (1–32 caracteres) e `establishment_id`
-  (inteiro de 1 a 4294967295). Retorna 400 se inválido, 500 se a NVS falhar
+  (BIGINT positivo), além de `establishment_name` e `qr_url` opcionais. Retorna 400 se inválido, 500 se a NVS falhar
   ou redireciona para `/` após salvar.
 - `GET /status`: estado do Wi-Fi, nome e ID atuais em texto simples. O cabeçalho
   `X-Uptime-Ms` informa o tempo desde o boot para conferir a reinicialização.
 - `POST /restart`: responde e agenda `ESP.restart()` após um segundo, sem apagar NVS.
 
 Os valores padrão são `ESP32-01` e estabelecimento `1`. `Preferences` grava
-os dois campos juntos na chave `config` do namespace `pager` na NVS.
+os campos juntos na chave `config` do namespace `pager` na NVS.
 O LittleFS permanece configurado como nas aulas, mas não é utilizado pelo firmware.
 
 Para testar persistência, salve `Pager-Teste-2` e estabelecimento `3`, confira

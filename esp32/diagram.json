@@ -12,7 +12,92 @@
         "flashSize": "16",
         "serialInterface": "USB_SERIAL_JTAG"
       }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "central",
+      "top": 130,
+      "left": 220,
+      "attrs": {
+        "color": "green",
+        "label": "Config"
+      }
+    },
+    {
+      "type": "wokwi-neopixel",
+      "id": "rgb",
+      "top": 210,
+      "left": 220,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-led",
+      "id": "motor",
+      "top": 260,
+      "left": 220,
+      "attrs": {
+        "color": "yellow",
+        "label": "Motor (sinal)"
+      }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "limit",
+      "top": 300,
+      "left": 220,
+      "attrs": {
+        "value": "330"
+      }
     }
   ],
-  "connections": []
+  "connections": [
+    [
+      "esp:5",
+      "central:1.l",
+      "green",
+      []
+    ],
+    [
+      "esp:GND.1",
+      "central:2.l",
+      "black",
+      []
+    ],
+    [
+      "esp:38",
+      "rgb:DIN",
+      "green",
+      []
+    ],
+    [
+      "esp:5V",
+      "rgb:VDD",
+      "red",
+      []
+    ],
+    [
+      "esp:GND.1",
+      "rgb:VSS",
+      "black",
+      []
+    ],
+    [
+      "esp:4",
+      "limit:1",
+      "orange",
+      []
+    ],
+    [
+      "limit:2",
+      "motor:A",
+      "orange",
+      []
+    ],
+    [
+      "esp:GND.1",
+      "motor:C",
+      "black",
+      []
+    ]
+  ]
 }

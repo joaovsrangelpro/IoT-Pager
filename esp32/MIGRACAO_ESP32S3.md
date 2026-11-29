@@ -1,5 +1,11 @@
 # Migração do Wokwi para ESP32-S3 físico — IoT Pager
 
+Este documento registra a migração original da placa. Para o firmware A3
+atual, consulte [modos Wi-Fi/LoRa](MODOS_WIFI_LORA.md) e
+[aceitação física](../HARDWARE_ACCEPTANCE.md), incluindo o circuito do motor,
+RGB externo, QR e diagnóstico. Os resultados datados abaixo são da versão
+anterior e do ESP32 sem periféricos.
+
 Migração do firmware de configurações (`esp32/src/main.cpp`) da simulação
 Wokwi para uma placa ESP32-S3 real. A lógica, as rotas HTTP e o formato de
 gravação na NVS foram preservados. A simulação continua funcionando pelo

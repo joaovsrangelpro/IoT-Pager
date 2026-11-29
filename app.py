@@ -1,8 +1,17 @@
+import base64
+import binascii
+import hmac
+import os
+
+import psycopg
+from werkzeug.exceptions import BadRequest, UnsupportedMediaType
+
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for
 from psycopg.errors import UniqueViolation
 
 import db
 import lora_protocol
+import queue_radio
 
 
 app = Flask(__name__)
@@ -130,6 +139,7 @@ def delete_establishment(establishment_id):
             SELECT id, name
             FROM public.iot_pager_establishment
             WHERE id = %s
+            FOR UPDATE
             """,
             (establishment_id,),
         ).fetchone()
@@ -162,9 +172,19 @@ def delete_establishment(establishment_id):
             """
             DELETE FROM public.iot_pager_queue_entry
             WHERE establishment_id = %s
+              AND status <> 'waiting'
+              AND reservation_code IS NULL
+              AND telegram_chat_id IS NULL
             """,
             (establishment_id,),
         )
+        if connection.execute(
+            "SELECT 1 FROM public.iot_pager_queue_entry WHERE establishment_id = %s LIMIT 1",
+            (establishment_id,),
+        ).fetchone():
+            connection.rollback()
+            return redirect(url_for("index", error="O estabelecimento possui entradas vinculadas à fila, reservas ou Telegram."))
+
         connection.execute(
             """
             DELETE FROM public.iot_pager_establishment
@@ -250,9 +270,15 @@ def register_queue_entry(establishment_id):
             except ValueError:
                 party_size = None
 
+            if user is not None and party_size is not None and 0 < party_size <= 2147483647 and lora_modem_id:
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    ("iot_pager:" + lora_modem_id,),
+                )
+
             if user is None:
                 error = "Selecione um usuário válido."
-            elif party_size is None or party_size <= 0:
+            elif party_size is None or not 0 < party_size <= 2147483647:
                 error = "Informe uma quantidade de pessoas maior que zero."
             elif lora_modem_error:
                 error = lora_modem_error
@@ -271,7 +297,7 @@ def register_queue_entry(establishment_id):
                 """
                 SELECT id
                 FROM public.iot_pager_queue_entry
-                WHERE lora_modem_id = %s
+                WHERE LOWER(BTRIM(lora_modem_id)) = %s
                   AND status = 'waiting'
                 """,
                 (lora_modem_id,),
@@ -427,7 +453,7 @@ def edit_queue_entry(establishment_id, entry_id):
             except ValueError:
                 party_size = None
 
-            if party_size is None or party_size <= 0:
+            if party_size is None or not 0 < party_size <= 2147483647:
                 error = "Informe uma quantidade de pessoas maior que zero."
             else:
                 updated_entry = connection.execute(
@@ -500,7 +526,7 @@ def serve_queue_entry(establishment_id, entry_id):
         updated_entry = connection.execute(
             """
             UPDATE public.iot_pager_queue_entry
-            SET status = 'served'
+            SET status = 'served', served_at = NOW()
             WHERE id = %s
               AND establishment_id = %s
               AND status = 'waiting'
@@ -585,16 +611,91 @@ def cancel_queue_entry(establishment_id, entry_id):
         connection.close()
 
 
+def require_gateway():
+    token = os.environ.get("PAGER_GATEWAY_TOKEN")
+    if not token:
+        abort(503, description="Gateway LoRa ainda não configurado.")
+    supplied = request.headers.get("Authorization", "")
+    if not hmac.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
+        abort(401)
+
+
+def gateway_json():
+    if request.content_length is None or request.content_length > 16384:
+        abort(413)
+    try:
+        return request.get_json()
+    except (BadRequest, UnsupportedMediaType):
+        abort(400, description="Envie JSON válido.")
+
+
+def snapshot_response(bindings):
+    connection = None
+    try:
+        connection = db.connect_db()
+        response = jsonify(queue_radio.snapshot(connection, bindings))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (psycopg.Error, RuntimeError):
+        abort(503, description="A leitura da fila está temporariamente indisponível.")
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+@app.post("/lora/presence")
+def lora_presence():
+    require_gateway()
+    data = gateway_json()
+    if not isinstance(data, dict):
+        abort(400)
+    try:
+        device = data["device_id"]
+        if type(data["f_port"]) is not int or type(data["frm_payload"]) is not str:
+            raise ValueError
+        raw = base64.b64decode(data["frm_payload"], validate=True)
+        presence = lora_protocol.decode_presence(raw, data["f_port"])
+        if presence is None:
+            raise ValueError
+        queue_radio.binding(device, presence["establishment_id"], presence["nonce"])
+    except (KeyError, TypeError, ValueError, binascii.Error):
+        abort(400, description="Uplink LoRa inválido.")
+    return jsonify({"device_id": device, **presence})
+
+
+@app.post("/lora/snapshot")
+def lora_snapshot():
+    require_gateway()
+    data = gateway_json()
+    if not isinstance(data, list) or not 1 <= len(data) <= 64:
+        abort(400, description="Informe de 1 a 64 pagers.")
+    try:
+        bindings = [queue_radio.binding(item["device_id"], item["establishment_id"], item["nonce"])
+                    for item in data]
+        if len({item[0] for item in bindings}) != len(bindings):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        abort(400, description="Pagers duplicados ou campos inválidos.")
+    return snapshot_response(bindings)
+
+
 @app.route("/establishments/<int:establishment_id>/lora/downlinks")
 def lora_downlinks(establishment_id):
-    """Estado atual de cada pager do estabelecimento, pronto para o TTN.
+    """Compatibilidade v1 ou snapshot v2 para uma sessão de presença."""
+    version = request.args.get("version", "1")
+    if version == "2":
+        require_gateway()
+        try:
+            modem = queue_radio.binding(
+                request.args.get("device_id"), str(establishment_id),
+                int(request.args.get("nonce", "")),
+            )
+        except ValueError:
+            abort(400, description="Informe device_id e nonce válidos.")
+        return snapshot_response([modem])
+    if version != "1":
+        abort(400, description="Versão desconhecida.")
 
-    Para cada pager (lora_modem_id), considera somente a entrada mais recente
-    dele, em qualquer estabelecimento; assim, um pager reaproveitado não
-    recebe o estado de um cliente anterior. O gateway (Node-RED) publica
-    cada item em ``topic`` com ``body`` após mudanças na fila. O ESP32 nunca
-    consulta o PostgreSQL.
-    """
     connection = db.connect_db()
 
     try:

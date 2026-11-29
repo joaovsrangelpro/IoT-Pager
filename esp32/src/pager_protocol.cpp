@@ -1,5 +1,7 @@
 #include "pager_protocol.h"
 
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,13 +28,31 @@ void writeU32(uint8_t *p, uint32_t v) {
   p[3] = v;
 }
 
-// Le um inteiro com sinal ate o proximo ':' ou o fim. Avanca "text".
-bool readInt(const char *&text, int &value) {
+uint64_t readU64(const uint8_t *p) {
+  return (uint64_t(readU32(p)) << 32) | readU32(p + 4);
+}
+
+uint16_t readU16(const uint8_t *p) {
+  return (uint16_t(p[0]) << 8) | p[1];
+}
+
+void toHex(const uint8_t *data, size_t size, char *hex) {
+  static const char digits[] = "0123456789ABCDEF";
+  for (size_t i = 0; i < size; i++) {
+    hex[2 * i] = digits[data[i] >> 4];
+    hex[2 * i + 1] = digits[data[i] & 0x0F];
+  }
+  hex[2 * size] = '\0';
+}
+
+bool readInt(const char *&text, int &value, char delimiter) {
   char *end = nullptr;
+  errno = 0;
   long parsed = strtol(text, &end, 10);
-  if (end == text || (*end != ':' && *end != '\0')) return false;
+  if (end == text || *end != delimiter || errno == ERANGE ||
+      parsed < INT_MIN || parsed > INT_MAX) return false;
   value = static_cast<int>(parsed);
-  text = *end == ':' ? end + 1 : end;
+  text = delimiter ? end + 1 : end;
   return true;
 }
 
@@ -63,8 +83,8 @@ bool parseRxLine(const char *line, RxFrame &frame) {
   }
   if (*p != ':' || frame.size == 0) return false;
   p++;
-  return readInt(p, frame.port) && readInt(p, frame.rssi) &&
-         readInt(p, frame.snr) && *p == '\0';
+  return readInt(p, frame.port, ':') && readInt(p, frame.rssi, ':') &&
+         readInt(p, frame.snr, '\0') && frame.port >= 1 && frame.port <= 223;
 }
 
 DecodeResult decodeQueueUpdate(const uint8_t *data, size_t size,
@@ -88,6 +108,41 @@ DecodeResult decodeQueueUpdate(const uint8_t *data, size_t size,
   return DecodeResult::Ok;
 }
 
+DecodeResult decodeSnapshot(const RxFrame &frame, uint64_t establishmentId, Snapshot &snapshot) {
+  if (frame.port != kDownlinkPort) return DecodeResult::WrongPort;
+  if (frame.size != kSnapshotSize) return DecodeResult::WrongSize;
+  const uint8_t *data = frame.data;
+  if ((data[0] & 0xF0) != 0x20) return DecodeResult::WrongType;
+  if (crc8(data, kSnapshotSize - 1) != data[kSnapshotSize - 1]) return DecodeResult::BadCrc;
+  uint8_t status = data[0] & 0x0F;
+  if (status > uint8_t(QueueStatus::Available)) return DecodeResult::BadStatus;
+  Snapshot value = {readU64(data + 1), readU64(data + 9), readU16(data + 17),
+                    readU16(data + 19), data[21], readU32(data + 22),
+                    readU16(data + 26), readU32(data + 28), QueueStatus(status)};
+  if (value.establishmentId != establishmentId) return DecodeResult::OtherEstablishment;
+  bool waiting = value.status == QueueStatus::Waiting;
+  if (!value.establishmentId || value.establishmentId > INT64_MAX || value.entryId > INT64_MAX ||
+      (!value.entryId && value.status != QueueStatus::Available) ||
+      value.serverEpoch < kMinEpoch || !value.nonce || value.servedAge >= 300 ||
+      (value.status != QueueStatus::Served && value.servedAge) ||
+      (waiting && (!value.position || value.position > value.groups)) ||
+      (!waiting && (value.position || value.waitMinutes != kUnknownWait))) {
+    return DecodeResult::BadFields;
+  }
+  snapshot = value;
+  return DecodeResult::Ok;
+}
+
+void encodePresenceHex(uint64_t establishmentId, uint32_t nonce, uint8_t reason, char *hex) {
+  uint8_t data[kPresenceSize];
+  data[0] = 0x82 + reason;
+  writeU32(data + 1, establishmentId >> 32);
+  writeU32(data + 5, establishmentId);
+  writeU32(data + 9, nonce);
+  data[13] = crc8(data, 13);
+  toHex(data, kPresenceSize, hex);
+}
+
 bool normalizeDevEui(const char *text, char *out) {
   static const char digits[] = "0123456789ABCDEF";
   size_t count = 0;
@@ -109,12 +164,7 @@ void encodeHelloHex(uint32_t establishmentId, uint32_t lastEntryId,
   writeU32(data + 5, lastEntryId);
   data[9] = reason;
   data[10] = crc8(data, kHelloSize - 1);
-  static const char digits[] = "0123456789ABCDEF";
-  for (size_t i = 0; i < kHelloSize; i++) {
-    hex[2 * i] = digits[data[i] >> 4];
-    hex[2 * i + 1] = digits[data[i] & 0x0F];
-  }
-  hex[2 * kHelloSize] = '\0';
+  toHex(data, kHelloSize, hex);
 }
 
 const char *decodeResultText(DecodeResult result) {
@@ -124,6 +174,8 @@ const char *decodeResultText(DecodeResult result) {
     case DecodeResult::WrongType: return "tipo desconhecido";
     case DecodeResult::BadCrc: return "CRC invalido";
     case DecodeResult::BadStatus: return "status invalido";
+    case DecodeResult::WrongPort: return "porta invalida";
+    case DecodeResult::BadFields: return "campos incoerentes";
     case DecodeResult::OtherEstablishment: return "de outro estabelecimento";
   }
   return "?";
@@ -134,6 +186,7 @@ const char *statusText(QueueStatus status) {
     case QueueStatus::Waiting: return "AGUARDANDO";
     case QueueStatus::Served: return "SUA VEZ!";
     case QueueStatus::Cancelled: return "CANCELADO";
+    case QueueStatus::Available: return "DISPONIVEL";
   }
   return "?";
 }

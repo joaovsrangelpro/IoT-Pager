@@ -5,3 +5,5 @@ __pycache__/
 .venv-esp32/
 .pio/
 .platformio/
+/pager_iot_a3_codigos.zip
+/IoT-Pager-*.zip

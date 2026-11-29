@@ -30,7 +30,7 @@ constexpr uint8_t kHelloType = 0x81;
 constexpr size_t kHelloSize = 11;
 constexpr uint8_t kUplinkPort = 10;
 
-enum class QueueStatus : uint8_t { Waiting = 0, Served = 1, Cancelled = 2 };
+enum class QueueStatus : uint8_t { Waiting = 0, Served = 1, Cancelled = 2, Available = 3 };
 
 struct QueueUpdate {
   uint32_t establishmentId;
@@ -46,6 +46,26 @@ enum class DecodeResult {
   BadCrc,
   BadStatus,
   OtherEstablishment,
+  WrongPort,
+  BadFields,
+};
+
+constexpr size_t kSnapshotSize = 33;
+constexpr size_t kPresenceSize = 14;
+constexpr uint8_t kDownlinkPort = 10;
+constexpr uint8_t kUnknownWait = 255;
+constexpr uint32_t kMinEpoch = 1700000000;
+
+struct Snapshot {
+  uint64_t establishmentId;
+  uint64_t entryId;
+  uint16_t position;
+  uint16_t groups;
+  uint8_t waitMinutes;
+  uint32_t serverEpoch;
+  uint16_t servedAge;
+  uint32_t nonce;
+  QueueStatus status;
 };
 
 // Linha do modem Radioenge: "RX:<hex>:<porta>:<rssi>:<snr>".
@@ -66,6 +86,9 @@ bool parseRxLine(const char *line, RxFrame &frame);
 DecodeResult decodeQueueUpdate(const uint8_t *data, size_t size,
                                uint32_t myEstablishmentId,
                                QueueUpdate &update);
+
+DecodeResult decodeSnapshot(const RxFrame &frame, uint64_t establishmentId, Snapshot &snapshot);
+void encodePresenceHex(uint64_t establishmentId, uint32_t nonce, uint8_t reason, char *hex);
 
 // DevEUI em texto hex (16 digitos; aceita ':', '-' e espacos). Normaliza
 // para maiusculas sem separadores em "out" (17 bytes).
