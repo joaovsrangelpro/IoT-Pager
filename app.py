@@ -214,8 +214,10 @@ def register_queue_entry(establishment_id):
         success = None
         selected_user_id = None
         party_size_text = ""
+        lora_modem_id = ""
 
         if request.method == "POST":
+            lora_modem_id = request.form.get("lora_modem_id", "").strip()
             party_size_text = request.form.get("party_size", "").strip()
 
             try:
@@ -259,11 +261,13 @@ def register_queue_entry(establishment_id):
                         INSERT INTO public.iot_pager_queue_entry (
                             user_id,
                             establishment_id,
-                            party_size
+                            party_size,
+                            lora_modem_id
                         )
-                        VALUES (%s, %s, %s)
+                        VALUES (%s, %s, %s, %s)
                         """,
-                        (selected_user_id, establishment_id, party_size),
+                        (selected_user_id, establishment_id, party_size,
+                         lora_modem_id or None),
                     )
                     connection.commit()
                 except UniqueViolation:
@@ -276,6 +280,7 @@ def register_queue_entry(establishment_id):
                     )
                     selected_user_id = None
                     party_size_text = ""
+                    lora_modem_id = ""
 
         return render_template(
             "new_queue_entry.html",
@@ -285,6 +290,7 @@ def register_queue_entry(establishment_id):
             success=success,
             selected_user_id=selected_user_id,
             party_size=party_size_text,
+            lora_modem_id=lora_modem_id,
         )
     finally:
         connection.close()
@@ -316,7 +322,8 @@ def view_queue(establishment_id):
                 TO_CHAR(
                     queue_entry.joined_at AT TIME ZONE 'America/Sao_Paulo',
                     'HH24:MI'
-                )
+                ),
+                queue_entry.lora_modem_id
             FROM public.iot_pager_queue_entry AS queue_entry
             JOIN public.clientes AS shared_user
               ON shared_user.id = queue_entry.user_id
@@ -458,7 +465,8 @@ def serve_queue_entry(establishment_id, entry_id):
         updated_entry = connection.execute(
             """
             UPDATE public.iot_pager_queue_entry
-            SET status = 'served'
+            SET status = 'served',
+                served_at = NOW()
             WHERE id = %s
               AND establishment_id = %s
               AND status = 'waiting'
