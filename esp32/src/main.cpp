@@ -1,27 +1,352 @@
 #include <Arduino.h>
+#include <GxEPD2_BW.h>
+#include <U8g2_for_Adafruit_GFX.h>
+#include <QRCodeGFX.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
 #include <stdint.h>
 
-// Placa fisica: credenciais locais em include/wifi_secrets.h (fora do Git).
-// Wokwi (ambiente meta3): rede simulada aberta Wokwi-GUEST no canal 6.
-#ifdef PAGER_PLACA_FISICA
+// Credenciais do Wi-Fi em include/wifi_secrets.h (fora do Git)
 #if __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
 #else
 #warning "include/wifi_secrets.h ausente: o Wi-Fi nao sera conectado."
 #endif
-#endif
 
+
+U8G2_FOR_ADAFRUIT_GFX fontes;
+GxEPD2_290_T94_V2 modeloTela(10, 14, 15, 16);
+GxEPD2_BW<GxEPD2_290_T94_V2, GxEPD2_290_T94_V2::HEIGHT> tela(modeloTela);
+QRCodeGFX qrcode(tela);
 WebServer server(80);
 Preferences preferences;
 
-String deviceName = "ESP32-01";
+const int PINO_MOTOR = 4;
+const bool TESTE_MOTOR = false; // true: motor sempre ligado (teste); false: funcionamento normal
+unsigned long instanteAnteriorAlerta = 0;
+bool alertaLigado = false;
+
+// Configuracoes (pagina web do ESP, gravadas na NVS)
+String deviceName = "26";          // nome do pager, aparece na tela
+String restaurante = "Ninja Sushi";
 uint32_t establishmentId = 1;
 bool nvsAvailable = false;
 bool restartRequested = false;
 unsigned long restartRequestedAt = 0;
+int minutosPorPessoa = 4;
+
+int posicao = 0;
+int tamanhoFila = 0;
+bool estaNaFila = false;
+String horaLiberacao = "";
+
+unsigned long segundosBase = 0;
+unsigned long instanteBase = 0;
+bool temHora = false;
+
+String horaDesenhada = "";
+unsigned long instanteUltimoUplink = 0;
+
+bool conectando = false;
+unsigned long instanteJoin = 0;
+
+
+void ajustarRelogio(String horario)
+{
+  int primeiroDoisPontos = horario.indexOf(':');
+  int segundoDoisPontos = horario.indexOf(':', primeiroDoisPontos + 1);
+
+  int hora = horario.substring(0, primeiroDoisPontos).toInt();
+  int minuto = 0;
+  int segundo = 0;
+
+  if (segundoDoisPontos > 0)
+  {
+    minuto = horario.substring(primeiroDoisPontos + 1, segundoDoisPontos).toInt();
+    segundo = horario.substring(segundoDoisPontos + 1).toInt();
+  }
+  else
+  {
+    minuto = horario.substring(primeiroDoisPontos + 1).toInt();
+  }
+
+  segundosBase = hora * 3600 + minuto * 60 + segundo;
+  instanteBase = millis();
+  temHora = true;
+}
+
+String doisDigitos(int numero)
+{
+  if (numero < 10)
+  {
+    return "0" + String(numero);
+  }
+  return String(numero);
+}
+
+String horaAtual()
+{
+  if (!temHora)
+  {
+    return "--:--";
+  }
+
+  unsigned long passou = (millis() - instanteBase) / 1000;
+  unsigned long agora = segundosBase + passou;
+
+  int hora = (agora / 3600) % 24;
+  int minuto = (agora / 60) % 60;
+
+  return doisDigitos(hora) + ":" + doisDigitos(minuto);
+}
+
+void desenharCabecalho(String titulo)
+{
+  fontes.setFont(u8g2_font_helvB12_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(6, 17);
+  fontes.print(titulo);
+  fontes.setCursor(251, 17);
+  fontes.print(horaAtual());
+
+  fontes.setFont(u8g2_font_open_iconic_all_2x_t);
+  fontes.setFontMode(1);
+  fontes.drawGlyph(227, 18, 123);
+
+  tela.drawLine(0, 22, 295, 22, GxEPD_BLACK);
+}
+
+void desenharTelaSemFila()
+{
+  tela.fillScreen(GxEPD_WHITE);
+
+  desenharCabecalho("PAGER");
+
+  fontes.setFont(u8g2_font_helvB24_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(131, 78);
+  fontes.print(deviceName);
+
+  fontes.setFont(u8g2_font_helvB12_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(27, 119);
+  fontes.print("Entre na fila de um restaurante");
+
+  tela.display(true);
+}
+
+void desenharTelaNaFila()
+{
+  tela.fillScreen(GxEPD_WHITE);
+
+  //maldito qr code tem que ser desenhado primeiro
+  qrcode.setScale(3);
+  qrcode.draw("https://google.com", 1, 19);
+
+  desenharCabecalho("PAGER " + deviceName);
+
+  fontes.setFont(u8g2_font_helvB10_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(16, 120);
+  fontes.print("Telegram");
+  fontes.setCursor(104, 38);
+  fontes.print("Restaurante");
+
+  fontes.setFont(u8g2_font_helvB14_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(104, 56);
+  fontes.print(restaurante);
+
+  fontes.setFont(u8g2_font_helvB18_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(104, 84);
+  fontes.print(String(posicao) + "º na fila");
+
+  fontes.setFont(u8g2_font_helvB10_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(104, 104);
+  fontes.print("Espera: ~" + String(posicao * minutosPorPessoa) + " min");
+  fontes.setCursor(104, 122);
+  fontes.print("Fila: " + String(tamanhoFila) + " pessoas");
+
+  tela.display(true);
+}
+
+void desenharTelaSuaVez()
+{
+  tela.fillScreen(GxEPD_WHITE);
+
+  desenharCabecalho("PAGER " + deviceName);
+
+  fontes.setFont(u8g2_font_helvB18_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(52, 52);
+  fontes.print("Chegou sua vez!");
+
+  fontes.setFont(u8g2_font_helvB12_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(47, 76);
+  fontes.print("Chegue em até 5 minutos");
+  fontes.setCursor(48, 94);
+  fontes.print("para garantir sua entrada.");
+
+  fontes.setFont(u8g2_font_helvB10_te);
+  fontes.setFontMode(1);
+  fontes.setCursor(53, 120);
+  fontes.print("Entrada liberada às: " + horaLiberacao);
+
+  tela.display(true);
+}
+
+void desenharTela()
+{
+  if (!estaNaFila)
+  {
+    desenharTelaSemFila();
+  }
+  else if (posicao <= 0)
+  {
+    desenharTelaSuaVez();
+  }
+  else
+  {
+    desenharTelaNaFila();
+  }
+
+  horaDesenhada = horaAtual();
+}
+
+void tratarDados(String dados)
+{
+  int primeiraVirgula = dados.indexOf(',');
+  int segundaVirgula = dados.indexOf(',', primeiraVirgula + 1);
+
+  if (primeiraVirgula < 0 || segundaVirgula < 0)
+  {
+    Serial.println("Formato invalido: " + dados);
+    return;
+  }
+
+  posicao = dados.substring(0, primeiraVirgula).toInt();
+  tamanhoFila = dados.substring(primeiraVirgula + 1, segundaVirgula).toInt();
+  ajustarRelogio(dados.substring(segundaVirgula + 1));
+
+  if (posicao < 0)
+  {
+    estaNaFila = false;   // fora da fila: tela inicial, motor e LED desligados
+    horaLiberacao = "";
+  }
+  else if (posicao == 0)
+  {
+    estaNaFila = true;    // chegou a vez: guarda a hora da liberacao uma vez so
+    if (horaLiberacao == "")
+    {
+      horaLiberacao = horaAtual();
+    }
+  }
+  else
+  {
+    estaNaFila = true;    // ainda esperando
+    horaLiberacao = "";
+  }
+
+  Serial.println("Fila: " + String(posicao) + "/" + String(tamanhoFila) +
+                 " as " + horaAtual());
+  desenharTela();
+}
+
+
+String hexadecimalParaTexto(String textoHexadecimal)
+{
+  String resultado = "";
+  textoHexadecimal.replace(" ", "");
+
+  for (int i = 0; i < textoHexadecimal.length(); i = i + 2)
+  {
+    String par = textoHexadecimal.substring(i, i + 2);
+    char caractere = (char)strtol(par.c_str(), NULL, 16);
+    resultado = resultado + caractere;
+  }
+  return resultado;
+}
+
+
+void pedirAtualizacao()
+{
+  Serial1.println("AT+SEND=1:" + deviceName);
+  instanteUltimoUplink = millis();
+}
+
+
+void conectar()
+{
+  Serial1.println("AT+JOIN");
+  conectando = true;
+  instanteJoin = millis();
+}
+
+void lerLoRa()
+{
+  String texto = "";
+  if (Serial1.available() > 0)
+  {
+    texto = Serial1.readStringUntil('\n');
+  }
+  else if (Serial.available() > 0)
+  {
+    texto = Serial.readStringUntil('\n');
+  }
+  else
+  {
+    return;
+  }
+
+  texto.trim();
+  Serial.println("[LORA] " + texto);
+
+  if (texto == "AT_NO_NETWORK_JOINED")
+  {
+    if (!conectando)
+    {
+      conectar();
+    }
+    return;
+  }
+
+  if (texto == "AT_JOIN_OK" || texto == "AT_ALREADY_JOINED")
+  {
+    conectando = false;
+    delay(500);
+    pedirAtualizacao(); 
+    return;
+  }
+
+  if (texto == "AT_JOIN_ERROR")
+  {
+    conectando = false;
+    return;
+  }
+
+  if (texto.startsWith("AT_"))
+  {
+    return;
+  }
+
+  if (!texto.startsWith("RX:"))
+  {
+    tratarDados(texto);
+    return;
+  }
+
+  int primeiroDoisPontos = texto.indexOf(':');
+  int segundoDoisPontos = texto.indexOf(':', primeiroDoisPontos + 1);
+  String hex = texto.substring(primeiroDoisPontos + 1, segundoDoisPontos);
+  tratarDados(hexadecimalParaTexto(hex));
+}
+
+
+// ===== Configuracao pela pagina web (codigo do Joao) =====
 
 bool lerId(const String &text, uint32_t &value) {
   if (text.isEmpty()) return false;
@@ -83,57 +408,45 @@ void carregarConfiguracoes() {
     Serial.println("NVS sem configuracao; usando valores padrao.");
     return;
   }
+  // Formato salvo: "id\nnome\nrestaurante"
   String saved = preferences.getString("config", "");
   int separator = saved.indexOf('\n');
+  int separator2 = saved.indexOf('\n', separator + 1);
   uint32_t savedId;
-  String savedName = saved.substring(separator + 1);
-  if (separator < 1 || !lerId(saved.substring(0, separator), savedId) ||
-      !nomeValido(savedName)) {
+  String savedName = saved.substring(separator + 1, separator2);
+  String savedRestaurant = saved.substring(separator2 + 1);
+  if (separator < 1 || separator2 < 0 || !lerId(saved.substring(0, separator), savedId) ||
+      !nomeValido(savedName) || !nomeValido(savedRestaurant)) {
     Serial.println("Configuracao NVS invalida; usando valores padrao.");
     return;
   }
   deviceName = savedName;
+  restaurante = savedRestaurant;
   establishmentId = savedId;
   Serial.println("Configuracoes recuperadas da NVS.");
 }
 
 void conectarWiFi() {
   WiFi.mode(WIFI_STA);
-#ifdef PAGER_PLACA_FISICA
 #ifndef WIFI_SSID
-  Serial.println("Wi-Fi nao configurado: crie include/wifi_secrets.h a partir de "
-                 "include/wifi_secrets.example.h e grave o firmware novamente.");
+  Serial.println("Wi-Fi nao configurado: crie include/wifi_secrets.h.");
   return;
 #else
   WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print("Conectando ao Wi-Fi \"");
-  Serial.print(WIFI_SSID);
-  Serial.print("\"");
-#endif
-#else
-  WiFi.begin("Wokwi-GUEST", "", 6);
   Serial.print("Conectando ao Wi-Fi");
-#endif
   unsigned long started = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - started < 20000) {
     delay(250);
     Serial.print(".");
   }
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println(" conectado.");
-    Serial.print("IP: ");
+    Serial.print(" conectado. Configuracao em: http://");
     Serial.println(WiFi.localIP());
   } else {
-#ifdef PAGER_PLACA_FISICA
-    Serial.print(" timeout (status ");
-    Serial.print(static_cast<int>(WiFi.status()));
-    Serial.println("). Verifique SSID, senha e se a rede e 2,4 GHz; "
-                   "novas tentativas continuam em segundo plano.");
-#else
-    Serial.println(" timeout. Verifique a rede simulada e o gateway.");
-#endif
+    Serial.println(" timeout; continua tentando em segundo plano.");
   }
+#endif
 }
 
 // Em rede real o Wi-Fi pode cair ou conectar depois do timeout do setup:
@@ -158,9 +471,13 @@ void mostrarPagina() {
 <body>
 <h1>IoT Pager - Configurações</h1>
 <form method="post" action="/config">
-<p><label>Nome do dispositivo:<br>
+<p><label>Nome do pager (aparece na tela):<br>
 <input name="device_name" maxlength="32" required value=")HTML";
   page += escaparHtml(deviceName);
+  page += R"HTML("></label></p>
+<p><label>Nome do restaurante (aparece na tela):<br>
+<input name="restaurant_name" maxlength="32" required value=")HTML";
+  page += escaparHtml(restaurante);
   page += R"HTML("></label></p>
 <p><label>ID do estabelecimento:<br>
 <input name="establishment_id" type="number" min="1" max="4294967295" step="1" required value=")HTML";
@@ -184,6 +501,13 @@ void receberConfiguracoes() {
                 "Informe um nome de 1 a 32 caracteres, sem caracteres de controle.");
     return;
   }
+  String newRestaurant = server.arg("restaurant_name");
+  newRestaurant.trim();
+  if (!nomeValido(newRestaurant)) {
+    server.send(400, "text/plain; charset=utf-8",
+                "Informe um nome de restaurante de 1 a 32 caracteres.");
+    return;
+  }
   uint32_t newId;
   if (!lerId(server.arg("establishment_id"), newId)) {
     server.send(400, "text/plain; charset=utf-8",
@@ -191,14 +515,16 @@ void receberConfiguracoes() {
     return;
   }
   // Uma chave guarda os dois campos juntos, evitando uma gravacao pela metade.
-  String saved = String(newId) + "\n" + newName;
+  String saved = String(newId) + "\n" + newName + "\n" + newRestaurant;
   if (!nvsAvailable || preferences.putString("config", saved) != saved.length()) {
     Serial.println("Falha ao salvar configuracoes na NVS.");
     server.send(500, "text/plain; charset=utf-8", "Falha ao salvar configurações na NVS.");
     return;
   }
   deviceName = newName;
+  restaurante = newRestaurant;
   establishmentId = newId;
+  desenharTela();                  // mostra o nome novo na hora
   Serial.println("Configuracoes salvas na NVS.");
   Serial.print("Dispositivo salvo: ");
   Serial.println(deviceName);
@@ -211,7 +537,8 @@ void receberConfiguracoes() {
 void mostrarStatus() {
   String status = "Wi-Fi: ";
   status += WiFi.status() == WL_CONNECTED ? "conectado" : "desconectado";
-  status += "\nDispositivo: " + deviceName;
+  status += "\nPager: " + deviceName;
+  status += "\nRestaurante: " + restaurante;
   status += "\nEstabelecimento: " + String(establishmentId) + "\n";
   // Permite conferir o reset real sem alterar o texto da pagina.
   server.sendHeader("X-Uptime-Ms", String(millis()));
@@ -226,43 +553,107 @@ void reiniciarDispositivo() {
   Serial.println("Reinicio por software solicitado; configuracoes NVS preservadas.");
 }
 
-void setup() {
+
+// A SETUP TÁ AQUI!!!!!!!!!!!!!!!
+void setup()
+{
   Serial.begin(115200);
-  unsigned long started = millis();
-  while (!Serial && millis() - started < 2000) delay(10);
-  Serial.println("\nIoT Pager - servidor de configuracoes");
-  carregarConfiguracoes();
-  Serial.print("Dispositivo carregado: ");
-  Serial.println(deviceName);
-  Serial.print("Estabelecimento carregado: ");
-  Serial.println(establishmentId);
-  conectarWiFi();
+  // while (!Serial); 
+  
+  Serial1.begin(9600, SERIAL_8N1, 47, 48);
+  delay(1000);
+
+  tela.init();
+  tela.setRotation(3);
+  tela.fillScreen(GxEPD_WHITE);
+  tela.display(false);
+
+  fontes.begin(tela);
+  fontes.setForegroundColor(GxEPD_BLACK);
+
+  pinMode(PINO_MOTOR, OUTPUT);
+  digitalWrite(PINO_MOTOR, LOW);
+
+  carregarConfiguracoes();         // nome do pager e restaurante salvos na NVS
+  desenharTela();
+
+  conectarWiFi();                  // pagina de configuracao (espera ate 20 s pelo Wi-Fi)
   server.on("/", HTTP_GET, mostrarPagina);
   server.on("/config", HTTP_POST, receberConfiguracoes);
   server.on("/status", HTTP_GET, mostrarStatus);
   server.on("/restart", HTTP_POST, reiniciarDispositivo);
   server.begin();
-#ifdef PAGER_PLACA_FISICA
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("HTTP na porta 80. Acesse: http://");
-    Serial.print(WiFi.localIP());
-    Serial.println("/");
-  } else {
-    Serial.println("HTTP na porta 80. O IP sera exibido quando o Wi-Fi conectar.");
-  }
-#else
-  Serial.println("HTTP na porta 80. No Mac: http://localhost:8180");
-#endif
+
+  Serial.println("Com debug no Lora");
+  conectar(); 
 }
 
-void loop() {
+void loop()
+{
+  lerLoRa();
+
   server.handleClient();
   acompanharWiFi();
-  // Aguarda a resposta HTTP sair antes de reiniciar o microcontrolador.
-  if (restartRequested && millis() - restartRequestedAt >= 1000) {
-    Serial.println("Executando ESP.restart()...");
-    restartRequested = false;
+  if (restartRequested && millis() - restartRequestedAt >= 1000)
+  {
     ESP.restart();
   }
-  delay(2);
+
+  if (conectando && millis() - instanteJoin > 30000)
+  {
+    conectando = false;
+  }
+
+  if (!conectando && millis() - instanteUltimoUplink > 15000)
+  {
+    pedirAtualizacao();
+  }
+
+  if (horaAtual() != horaDesenhada)
+  {
+    desenharTela();
+  }
+
+  // --- Controle do Motor e LED RGB ---
+  if (TESTE_MOTOR)
+  {
+    digitalWrite(PINO_MOTOR, HIGH); // teste: ignora a fila e deixa o motor ligado
+    return;
+  }
+
+  static int ultimoEstadoLed = -1; // Evita chamar rgbLedWrite() mil vezes por segundo
+
+  if (!estaNaFila)
+  {
+    // posicao -1: fora da fila (desistiu, sem entrada ou atendido ha mais de 5 min)
+    digitalWrite(PINO_MOTOR, LOW);
+    if (ultimoEstadoLed != 0)
+    {
+      rgbLedWrite(38, 0, 0, 0);
+      ultimoEstadoLed = 0;
+    }
+  }
+  else if (posicao > 0)
+  {
+    // esperando na fila: motor parado, LED verde
+    digitalWrite(PINO_MOTOR, LOW);
+    if (ultimoEstadoLed != 1)
+    {
+      rgbLedWrite(38, 0, 40, 0);
+      ultimoEstadoLed = 1;
+    }
+  }
+  else
+  {
+    // posicao 0: chegou a vez (atendido ha menos de 5 min) -> motor e LED vermelho pulsando
+    ultimoEstadoLed = 2;
+    unsigned long instanteAtual = millis();
+    if (instanteAtual > instanteAnteriorAlerta + 500)
+    {
+      alertaLigado = !alertaLigado;
+      digitalWrite(PINO_MOTOR, alertaLigado ? HIGH : LOW);
+      rgbLedWrite(38, alertaLigado ? 255 : 0, 0, 0);
+      instanteAnteriorAlerta = instanteAtual;
+    }
+  }
 }
