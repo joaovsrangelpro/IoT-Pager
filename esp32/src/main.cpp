@@ -2,6 +2,7 @@
 #include <GxEPD2_BW.h>
 #include <U8g2_for_Adafruit_GFX.h>
 #include <QRCodeGFX.h>
+#include <Adafruit_NeoPixel.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Preferences.h>
@@ -24,8 +25,24 @@ Preferences preferences;
 
 const int PINO_MOTOR = 4;
 const bool TESTE_MOTOR = false; // true: motor sempre ligado (teste); false: funcionamento normal
-unsigned long instanteAnteriorAlerta = 0;
-bool alertaLigado = false;
+
+// --- Fita de LED e motor (adaptado do codigo do Eric) ---
+const int PINO_LED = 9;
+const int NUM_LEDS = 15;
+Adafruit_NeoPixel strip(NUM_LEDS, PINO_LED, NEO_GRB + NEO_KHZ800);
+
+enum ESTADO
+{
+  DESLIGADO,   // fora da fila: fita apagada, motor parado
+  HIBERNANDO,  // na fila: piscada verde a cada 10 s
+  ESPERANDO,   // chegou a vez: pausa de 2 s entre os alertas
+  ALERTA,      // chegou a vez: acende os LEDs em vermelho um a um, motor ligado
+  DESCANSO     // chegou a vez: apaga tudo e volta a esperar
+};
+
+ESTADO estado = DESLIGADO;
+unsigned long instanteAnterior = 0;
+int ledAtual = 0;
 
 // Configuracoes (pagina web do ESP, gravadas na NVS)
 String deviceName = "26";          // nome do pager, aparece na tela
@@ -142,7 +159,7 @@ void desenharTelaNaFila()
 
   //maldito qr code tem que ser desenhado primeiro
   qrcode.setScale(3);
-  qrcode.draw("https://google.com", 1, 19);
+  qrcode.draw("https://t.me/Pager_iot_bot", 1, 19);
 
   desenharCabecalho("PAGER " + deviceName);
 
@@ -554,6 +571,103 @@ void reiniciarDispositivo() {
 }
 
 
+// Escolhe o estado da fita/motor pela fila e roda as animacoes do Eric
+void atualizarLedMotor()
+{
+  unsigned long instanteAtual = millis();
+
+  // 1) a fila decide o estado
+  if (!estaNaFila)
+  {
+    if (estado != DESLIGADO)
+    {
+      estado = DESLIGADO;
+      strip.clear();
+      strip.show();
+      digitalWrite(PINO_MOTOR, LOW);
+    }
+    return;
+  }
+
+  if (posicao > 0)
+  {
+    if (estado != HIBERNANDO)
+    {
+      estado = HIBERNANDO;
+      strip.setBrightness(20);
+      strip.clear();
+      strip.show();
+      digitalWrite(PINO_MOTOR, LOW);
+      instanteAnterior = instanteAtual;
+    }
+  }
+  else if (estado == DESLIGADO || estado == HIBERNANDO)
+  {
+    estado = ESPERANDO;          // posicao 0: comeca o ciclo de alerta
+    strip.setBrightness(50);
+    strip.clear();
+    strip.show();
+    instanteAnterior = instanteAtual;
+  }
+
+  // 2) animacoes (codigo do Eric)
+  if (estado == HIBERNANDO)
+  {
+    if (instanteAtual - instanteAnterior >= 10000)
+    {
+      for (int i = 0; i < NUM_LEDS; i++)
+      {
+        strip.setPixelColor(i, strip.Color(0, 255, 0));
+      }
+      strip.show();
+    }
+    if (instanteAtual - instanteAnterior >= 10100)
+    {
+      instanteAnterior = instanteAtual;
+      strip.clear();
+      strip.show();
+    }
+  }
+
+  if (estado == ESPERANDO)
+  {
+    if (instanteAtual - instanteAnterior >= 2000)
+    {
+      instanteAnterior = instanteAtual;
+      ledAtual = 0;
+      digitalWrite(PINO_MOTOR, HIGH);
+      estado = ALERTA;
+    }
+  }
+
+  if (estado == ALERTA)
+  {
+    if (instanteAtual - instanteAnterior >= 150)
+    {
+      instanteAnterior = instanteAtual;
+      strip.setPixelColor(ledAtual, strip.Color(255, 0, 0));
+      strip.show();
+      ledAtual++;
+      if (ledAtual >= NUM_LEDS)
+      {
+        estado = DESCANSO;
+      }
+    }
+  }
+
+  if (estado == DESCANSO)
+  {
+    if (instanteAtual - instanteAnterior >= 300)
+    {
+      instanteAnterior = instanteAtual;
+      strip.clear();
+      strip.show();
+      digitalWrite(PINO_MOTOR, LOW);
+      estado = ESPERANDO;
+    }
+  }
+}
+
 // A SETUP TÁ AQUI!!!!!!!!!!!!!!!
 void setup()
 {
@@ -573,6 +687,11 @@ void setup()
 
   pinMode(PINO_MOTOR, OUTPUT);
   digitalWrite(PINO_MOTOR, LOW);
+
+  strip.begin();
+  strip.setBrightness(20);
+  strip.clear();
+  strip.show();
 
   carregarConfiguracoes();         // nome do pager e restaurante salvos na NVS
   desenharTela();
@@ -614,46 +733,12 @@ void loop()
     desenharTela();
   }
 
-  // --- Controle do Motor e LED RGB ---
+  // --- Fita de LED e motor ---
   if (TESTE_MOTOR)
   {
     digitalWrite(PINO_MOTOR, HIGH); // teste: ignora a fila e deixa o motor ligado
     return;
   }
 
-  static int ultimoEstadoLed = -1; // Evita chamar rgbLedWrite() mil vezes por segundo
-
-  if (!estaNaFila)
-  {
-    // posicao -1: fora da fila (desistiu, sem entrada ou atendido ha mais de 5 min)
-    digitalWrite(PINO_MOTOR, LOW);
-    if (ultimoEstadoLed != 0)
-    {
-      rgbLedWrite(38, 0, 0, 0);
-      ultimoEstadoLed = 0;
-    }
-  }
-  else if (posicao > 0)
-  {
-    // esperando na fila: motor parado, LED verde
-    digitalWrite(PINO_MOTOR, LOW);
-    if (ultimoEstadoLed != 1)
-    {
-      rgbLedWrite(38, 0, 40, 0);
-      ultimoEstadoLed = 1;
-    }
-  }
-  else
-  {
-    // posicao 0: chegou a vez (atendido ha menos de 5 min) -> motor e LED vermelho pulsando
-    ultimoEstadoLed = 2;
-    unsigned long instanteAtual = millis();
-    if (instanteAtual > instanteAnteriorAlerta + 500)
-    {
-      alertaLigado = !alertaLigado;
-      digitalWrite(PINO_MOTOR, alertaLigado ? HIGH : LOW);
-      rgbLedWrite(38, alertaLigado ? 255 : 0, 0, 0);
-      instanteAnteriorAlerta = instanteAtual;
-    }
-  }
+  atualizarLedMotor();
 }
