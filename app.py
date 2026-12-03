@@ -1,3 +1,5 @@
+import random
+
 from flask import Flask, abort, redirect, render_template, request, url_for
 from psycopg.errors import UniqueViolation
 
@@ -5,6 +7,23 @@ import db
 
 
 app = Flask(__name__)
+
+
+def gerar_codigo_reserva(connection):
+    """Sorteia um codigo de 5 digitos que nenhuma entrada aguardando esteja usando."""
+    while True:
+        codigo = str(random.randint(10000, 99999))
+        em_uso = connection.execute(
+            """
+            SELECT id
+            FROM public.iot_pager_queue_entry
+            WHERE reservation_code = %s
+              AND status = 'waiting'
+            """,
+            (codigo,),
+        ).fetchone()
+        if em_uso is None:
+            return codigo
 
 
 @app.route("/")
@@ -255,6 +274,7 @@ def register_queue_entry(establishment_id):
             ).fetchone() is not None:
                 error = "Este usuário já está aguardando nesta fila."
             else:
+                reservation_code = gerar_codigo_reserva(connection)
                 try:
                     connection.execute(
                         """
@@ -262,12 +282,13 @@ def register_queue_entry(establishment_id):
                             user_id,
                             establishment_id,
                             party_size,
-                            lora_modem_id
+                            lora_modem_id,
+                            reservation_code
                         )
-                        VALUES (%s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s)
                         """,
                         (selected_user_id, establishment_id, party_size,
-                         lora_modem_id or None),
+                         lora_modem_id or None, reservation_code),
                     )
                     connection.commit()
                 except UniqueViolation:
@@ -276,7 +297,8 @@ def register_queue_entry(establishment_id):
                 else:
                     success = (
                         f"{user[1]} entrou na fila de {establishment[1]} "
-                        f"com {party_size} pessoa(s)."
+                        f"com {party_size} pessoa(s). "
+                        f"Código para o Telegram: {reservation_code}"
                     )
                     selected_user_id = None
                     party_size_text = ""
@@ -323,7 +345,8 @@ def view_queue(establishment_id):
                     queue_entry.joined_at AT TIME ZONE 'America/Sao_Paulo',
                     'HH24:MI'
                 ),
-                queue_entry.lora_modem_id
+                queue_entry.lora_modem_id,
+                queue_entry.reservation_code
             FROM public.iot_pager_queue_entry AS queue_entry
             JOIN public.clientes AS shared_user
               ON shared_user.id = queue_entry.user_id

@@ -26,6 +26,7 @@
               <span>{{ entry[2] }} pessoa(s)</span>
               <span>Entrada: {{ entry[3] }}</span>
               <span>Pager: {{ entry[4] or "sem pager" }}</span>
+              <span>Código Telegram: {{ entry[5] or "sem código" }}</span>
               <div class="queue-actions">
                 <form class="inline-form" method="post" action="{{ url_for('serve_queue_entry', establishment_id=establishment[0], entry_id=entry[0]) }}">
                   <button type="submit">Dar baixa</button>

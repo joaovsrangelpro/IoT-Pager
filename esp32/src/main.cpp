@@ -28,7 +28,7 @@ const bool TESTE_MOTOR = false; // true: motor sempre ligado (teste); false: fun
 
 // --- Fita de LED e motor (adaptado do codigo do Eric) ---
 const int PINO_LED = 9;
-const int NUM_LEDS = 15;
+const int NUM_LEDS = 28;
 Adafruit_NeoPixel strip(NUM_LEDS, PINO_LED, NEO_GRB + NEO_KHZ800);
 
 enum ESTADO
@@ -245,6 +245,10 @@ void tratarDados(String dados)
     return;
   }
 
+  int posicaoAntes = posicao;
+  int tamanhoAntes = tamanhoFila;
+  bool naFilaAntes = estaNaFila;
+
   posicao = dados.substring(0, primeiraVirgula).toInt();
   tamanhoFila = dados.substring(primeiraVirgula + 1, segundaVirgula).toInt();
   ajustarRelogio(dados.substring(segundaVirgula + 1));
@@ -270,7 +274,10 @@ void tratarDados(String dados)
 
   Serial.println("Fila: " + String(posicao) + "/" + String(tamanhoFila) +
                  " as " + horaAtual());
-  desenharTela();
+  if (posicao != posicaoAntes || tamanhoFila != tamanhoAntes || estaNaFila != naFilaAntes)
+  {
+    desenharTela();   // so redesenha quando algo da fila mudou
+  }
 }
 
 
